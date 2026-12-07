@@ -48,8 +48,12 @@ Cache::Cache(KvPool &pool, KvTier *kvTier, std::shared_ptr<model::DiskBudget> di
           window ? window->unitPages : 0),
       states_(kv_, recency_, [this](uint64_t block, bool inUse, bool ahead, uint64_t pointsBefore) {
                 // A state's write has its point's worth (writeWorth), as of
-                // its last use.
-                return freeDiskSpace(inUse, false, ahead, {.rank = writeWorth(block).rank, .lastUse = pointsBefore});
+                // its last use. 0ics: a copy ahead by use, as of the
+                // earliest use on its chain (aheadWorth), which keeps the
+                // chain's own copies.
+                const uint64_t used =
+                    ahead && giveWayByUse_ ? std::min(pointsBefore, aheadWorth(block).lastUse) : pointsBefore;
+                return freeDiskSpace(inUse, false, ahead, {.rank = writeWorth(block).rank, .lastUse = used});
               },
               persistent_) {
   // Spilled K/V lives in the tier's copies, within its quota.
@@ -4191,6 +4195,9 @@ Cache::DiskChoice Cache::nextDiskReplacement(bool inUse, bool active, bool ahead
   // stays but for a Spill lane's active KV, as a running lane beats a
   // queued one. A point's K/V on the SSD goes with its state, as copies no
   // state needs.
+  // 0ics (setGiveWayByUse): a copy ahead on a persistent tier takes room as a point's write does, of what memory holds
+  // only the copies used before it, then the points used before it, none of its own chain's; never rank 3.
+  const bool byUse = giveWayByUse_ && persistent_ && ahead;
   std::optional<CacheEvictionCandidate> history, point;
   for (auto each = states_.diskCandidate(false); each && !history; each = states_.diskCandidate(false, each)) {
     ++searchVisits_;
@@ -4198,7 +4205,7 @@ Cache::DiskChoice Cache::nextDiskReplacement(bool inUse, bool active, bool ahead
       continue;
     if (diskHistory(each->id))
       history = each;
-    else if (!point)
+    else if (!point && !(byUse && ownChain(each->id)))
       point = each;
   }
   // Rank 1, one order, the oldest first: history and the copies of what
@@ -4214,8 +4221,24 @@ Cache::DiskChoice Cache::nextDiskReplacement(bool inUse, bool active, bool ahead
   if (!ahead) {
     consider(DiskVictim::StateCopy, states_.diskCandidate(true));
     consider(DiskVictim::KvCopy, kv_.diskCandidate(true));
+  } else if (byUse) {
+    const auto usedBefore = [&](DiskVictim kind, const std::optional<CacheEvictionCandidate> &at) {
+      if (at && at->lastUsed < worth.lastUse)
+        consider(kind, at);
+    };
+    // Past the chains queued requests restore (certainReuse) and its own: with the rule a restart keeps them whole.
+    std::optional<CacheEvictionCandidate> state = states_.diskCandidate(true);
+    for (; state && state->lastUsed < worth.lastUse && (certainReuse(state->id) || ownChain(state->id));
+         state = states_.diskCandidate(true, state))
+      ++searchVisits_;
+    std::optional<CacheEvictionCandidate> copy = kv_.diskCandidate(true);
+    for (; copy && copy->lastUsed < worth.lastUse && (wanted_.holds(copy->id) || ownChain(copy->id));
+         copy = kv_.diskCandidate(true, copy->id))
+      ++searchVisits_;
+    usedBefore(DiskVictim::StateCopy, state);
+    usedBefore(DiskVictim::KvCopy, copy);
   }
-  if (next || ahead)
+  if (next || (ahead && !byUse))
     return {next};
   if (forHistory)
     return {.refused = true};
@@ -4223,6 +4246,8 @@ Cache::DiskChoice Cache::nextDiskReplacement(bool inUse, bool active, bool ahead
   if (point)
     return point->lastUsed < worth.lastUse ? DiskChoice{pick(DiskVictim::StateOnly, point)}
                                            : DiskChoice{.refused = true};
+  if (byUse)
+    return {};
   // Rank 3, only for a copy in use.
   return {pick(DiskVictim::StateInUse, inUse ? states_.inUseDiskCandidate() : std::nullopt)};
 }
@@ -4513,9 +4538,11 @@ PersistStatus Cache::persist(uint64_t block) {
     if (persisting_.block && kv_.contains(persisting_.block))
       kv_.historyChanged(persisting_.block);
     kv_.historyChanged(block);
-    persisting_ = {block, kv_.chain(block).blocks, 0, 0};
+    persisting_ = {block, kv_.chain(block).blocks, 0, 0, {}};
     for (size_t index = 0; index < persisting_.blocks.size(); ++index)
       persisting_.bytes += copyBytes(persisting_.blocks[index], pointParts(index, persisting_.blocks.size()));
+    if (giveWayByUse_)
+      persisting_.own.insert(persisting_.blocks.begin(), persisting_.blocks.end());
   }
   // Waiting for room would hold back the points after this one.
   if (!pointFits(persisting_))
@@ -4563,7 +4590,7 @@ PersistStatus Cache::persist(uint64_t block) {
       }
       const auto [parts, into] = copyParts(id, want);
       std::shared_ptr<KvDiskSlot> slot =
-          persistent_ ? acquireDiskSlot(parts, model::DiskBudget::Draw::Cache, false, true, into)
+          persistent_ ? acquireDiskSlot(parts, model::DiskBudget::Draw::Cache, false, true, into, aheadWorth(block))
                       : tier_->acquireSlot(parts, model::DiskBudget::Draw::Cache, into);
       if (!slot)
         return settled(PersistStatus::Refused);

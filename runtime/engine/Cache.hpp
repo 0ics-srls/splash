@@ -993,6 +993,10 @@ public:
   // the request resumes from (CacheProbe::restoredChain), are of certain
   // reuse until the next call.
   void setWantedChains(std::vector<std::span<const uint64_t>> chains);
+  // 0ics (SPLASH_0ICS_CACHE_BY_USE): at a full quota of a persistent tier a copy ahead takes room as a point's write
+  // does — ranks 0-1 and the points used before it (Worth::lastUse) — instead of none, so that the conversation used
+  // longest ago gives way to the newest one's restore point. Off: upstream's order (freeDiskSpace).
+  void setGiveWayByUse(bool on) noexcept { giveWayByUse_ = on; }
 
   // Releases every empty extent, but one with keepRunway, and returns the
   // bytes released.
@@ -1459,6 +1463,11 @@ private:
   // a unit's window parts' write read (DiskWorth).
   using Worth = DiskWorth;
   [[nodiscard]] Worth writeWorth(uint64_t block, const std::unordered_set<uint64_t> &gone = {}) const;
+  // 0ics (setGiveWayByUse): what a copy ahead of the point at the block is worth, its point's (writeWorth). Off:
+  // upstream's, the default Worth.
+  [[nodiscard]] Worth aheadWorth(uint64_t block) const { return giveWayByUse_ ? writeWorth(block) : Worth{}; }
+  // 0ics (setGiveWayByUse): a block of the chain persist() copies ahead (PersistCursor::own).
+  [[nodiscard]] bool ownChain(uint64_t block) const { return persisting_.own.contains(block); }
   // How every release takes a state (reclaimState, the tails, the count):
   // demoted, its RAM copy leaving through its SSD copy or the staging
   // buffer's write and its tail's units as their window parts are written,
@@ -1895,6 +1904,8 @@ private:
     std::vector<uint64_t> blocks;
     size_t landed = 0;
     uint64_t bytes = 0;
+    // 0ics (setGiveWayByUse): the chain's blocks, whose copies and points its copy ahead never gives up.
+    std::unordered_set<uint64_t> own;
   };
   // Whether the restore point persist() copies fits the room it may take.
   // A persistent tier gives up older points for it as a full quota does
@@ -2070,6 +2081,8 @@ private:
   uint64_t copySerial_ = 0;
   std::optional<CacheSpillPolicy> spill_;
   bool persistent_;
+  // 0ics: setGiveWayByUse.
+  bool giveWayByUse_ = false;
   std::optional<CacheWindowPolicy> window_;
   uint64_t refusedStates_ = 0;
   mutable uint64_t searchVisits_ = 0;

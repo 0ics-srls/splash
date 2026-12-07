@@ -1107,6 +1107,23 @@ quota writes nothing. Memory letting pages go writes them as before, taking
 the room of history and of copies of what memory holds, those of the
 conversation used longest ago first.
 
+0ics: with `SPLASH_0ICS_CACHE_BY_USE=1` (`0` or unset: the order above; any
+other value stops the start) a full quota turns over by use instead: a point's
+copies take room as memory letting pages go does, from history, from the copies
+of what memory holds that were used before the conversation's last use, then
+from the points on the SSD alone used before it, and never from its own chain,
+from a conversation used after it or from the chain a queued request restores.
+So the conversation in use keeps its newest point and the one used longest ago
+gives way: after a model swap or a crash the work in progress comes back, not
+a conversation nobody uses (on Qwen4-35B-A3B at a 3G quota with three
+conversations of 132, 51 and 175 thousand tokens, after a restart the newest
+one's 180,000 tokens came back from the disk in 0.5 s, where without the rule
+they were read again in 25 s). A copy is worth its point's last use, and its
+own chain is never given up. The price is the rotation the order above avoids
+— two conversations taking turns at a quota too small for both write their
+points again in turn — which a quota sized for the conversations in use keeps
+rare. The log says at the start that the rule is on.
+
 What a crash takes back depends on which of three states the cache is in:
 
 - While the quota has room, every conversation's newest point within a stride

@@ -6,6 +6,7 @@
 #include "TestKvTier.hpp"
 #include "TestWriteBudget.hpp"
 #include "engine/Cache.hpp"
+#include "engine/EnvironmentFlag0ics.hpp"
 #include "model/SlotFile.hpp"
 
 #include <algorithm>
@@ -22,6 +23,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -1234,9 +1236,11 @@ struct Conversations {
 // two writers, only as much as they need: the queued conversation, though
 // used longer ago still, keeps its state and its whole chain, and the one
 // used last keeps everything.
-void testAFullTemporaryQuotaGivesWayByUseAndKeepsAQueuedRestore() {
+// 0ics: the same with the persistent tier's rule on (byUse, SPLASH_0ICS_CACHE_BY_USE): a temporary tier ignores it.
+void testAFullTemporaryQuotaGivesWayByUseAndKeepsAQueuedRestore(bool byUse = false) {
   constexpr uint32_t whole = Conversations::blocks * KvCache::pageTokens;
   Conversations c(3 * Conversations::blocks);
+  c.cache.setGiveWayByUse(byUse);
   for (int each = 0; each < 3; ++each) {
     c.add();
     c.release();
@@ -1259,9 +1263,11 @@ void testAFullTemporaryQuotaGivesWayByUseAndKeepsAQueuedRestore() {
 
 // Never to a conversation used longer ago: once only newer conversations'
 // points are left, a write is refused and its item leaves without a copy.
-void testAFullTemporaryQuotaRefusesAWriteOfAConversationUsedLonger() {
+// 0ics: the same with the persistent tier's rule on (byUse, SPLASH_0ICS_CACHE_BY_USE): a temporary tier ignores it.
+void testAFullTemporaryQuotaRefusesAWriteOfAConversationUsedLonger(bool byUse = false) {
   constexpr uint32_t whole = Conversations::blocks * KvCache::pageTokens;
   Conversations c(2 * Conversations::blocks);
+  c.cache.setGiveWayByUse(byUse);
   for (int each = 0; each < 2; ++each) {
     c.add();
     c.release();
@@ -1273,6 +1279,22 @@ void testAFullTemporaryQuotaRefusesAWriteOfAConversationUsedLonger() {
   require(c.resumes(0) == whole && c.resumes(1) == whole,
           "a write of a conversation used longer ago took the room of newer ones");
   require(c.resumes(older) == 0, "the conversation used longest ago kept a point the quota could not hold");
+}
+
+// 0ics: a SPLASH_0ICS_* switch is off unset or "0", on at "1", and any other value is an error that names it.
+void testAnEngineSwitchIsOffOnOrAnError() {
+  constexpr const char *name = "SPLASH_0ICS_CACHE_BY_USE";
+  require(!environmentFlag(name, nullptr) && !environmentFlag(name, "0") && environmentFlag(name, "1"),
+          "an unset or \"0\" switch was not off, or \"1\" was not on");
+  for (const char *value : {"", "2", "true"}) {
+    bool named = false;
+    try {
+      static_cast<void>(environmentFlag(name, value));
+    } catch (const std::invalid_argument &error) {
+      named = std::string_view(error.what()).find(name) != std::string_view::npos;
+    }
+    require(named, std::string("the value \"") + value + "\" was not refused with the switch's name");
+  }
 }
 
 // A side request from a conversation's tip, whose own state lands on the
@@ -10016,6 +10038,9 @@ int main() {
     testAFullTemporaryQuotaStillDemotesByReplacingItsOldestCopy();
     testAFullTemporaryQuotaGivesWayByUseAndKeepsAQueuedRestore();
     testAFullTemporaryQuotaRefusesAWriteOfAConversationUsedLonger();
+    testAFullTemporaryQuotaGivesWayByUseAndKeepsAQueuedRestore(true);
+    testAFullTemporaryQuotaRefusesAWriteOfAConversationUsedLonger(true);
+    testAnEngineSwitchIsOffOnOrAnError();
     testConversationsTakingTurnsAtAFullTemporaryQuotaResume();
     testASideBranchsStateOnTheSsdLeavesTheTipAPoint();
     testARefusedWriteSearchesTheOrdersOnce();

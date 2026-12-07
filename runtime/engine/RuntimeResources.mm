@@ -5,6 +5,7 @@
 #include "StderrLine.hpp"
 #include "Supervision.hpp"
 #include "engine/DiskLabels.hpp"
+#include "engine/EnvironmentFlag0ics.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/PagedAttention.h"
 #include "model/ExpertStore.hpp"
@@ -19,6 +20,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <iomanip>
 #include <limits>
 #include <numeric>
@@ -1359,6 +1361,12 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     if (kvLayout.windowedLayers)
       windowPolicy = CacheWindowPolicy{.windowPages = kvLayout.windowPages(), .unitPages = kvLayout.windowUnitPages()};
     auto cache = std::make_unique<engine::Cache>(*kvPool, kvTier.get(), disk.budget, spillPolicy, windowPolicy);
+    // 0ics: the persistent cache's order at a full quota by use (Cache::setGiveWayByUse).
+    const bool giveWayByUse =
+        engine::environmentFlag("SPLASH_0ICS_CACHE_BY_USE", std::getenv("SPLASH_0ICS_CACHE_BY_USE"));
+    cache->setGiveWayByUse(giveWayByUse);
+    if (giveWayByUse && cache->persistent())
+      logLine("Persistent cache: at a full quota the conversation used longest ago gives way (SPLASH_0ICS_CACHE_BY_USE)");
     cache->sparseHistory(config.cacheHistorySpacingTokens);
     if (disk.space)
       cache->setDiskMeasure([space = disk.space.get()] { space->measure(); });

@@ -815,6 +815,162 @@ void testAFullQuotaRefusesANewPointRatherThanRotate() {
   process.cache.checkInvariants();
 }
 
+// 0ics (SPLASH_0ICS_CACHE_BY_USE): what a restart resumes of a conversation, by its prompt.
+uint32_t resumedAfterARestart(const Process &earlier, const std::vector<uint32_t> &prompt) {
+  Process next(true);
+  static_cast<void>(next.adopt(earlier.kvLabels(), earlier.stateLabels()));
+  std::vector<uint32_t> asked = prompt;
+  asked.push_back(7);
+  const uint32_t resumed = next.cache.lookup(asked, {}).resumeBoundary();
+  next.cache.checkInvariants();
+  return resumed;
+}
+
+// 0ics (SPLASH_0ICS_CACHE_BY_USE): two conversations in memory fill the quota with their points; a third, used
+// after them, is copied ahead. With the rule on, its copy takes the room of the conversation used longest ago, and a
+// restart resumes the third whole, the oldest at nothing and the other whole. Off, upstream's order: the third's
+// point is refused and the restart resumes the two before it whole.
+void testAFullQuotaGivesWayToTheConversationUsedLast(bool byUse) {
+  const std::string rule = byUse ? "rule on: " : "rule off: ";
+  Process process(true);
+  process.cache.setGiveWayByUse(byUse);
+  process.tier.capacity = 6;
+  process.shelf->capacity = 2;
+  const std::vector<uint32_t> oldestPrompt = promptOf(1000, 3), olderPrompt = promptOf(2000, 3),
+                              newestPrompt = promptOf(3000, 2);
+  const uint64_t oldest = process.cachePrompt(1, oldestPrompt)[2];
+  process.publish(oldest);
+  const uint64_t older = process.cachePrompt(2, olderPrompt)[2];
+  process.publish(older);
+  require(process.persist(oldest) == PersistStatus::Durable && process.persist(older) == PersistStatus::Durable &&
+              process.tier.slots == 6 && process.shelf->disk.size() == 2,
+          rule + "fixture: the two points did not fill the quota");
+  const uint64_t newest = process.cachePrompt(3, newestPrompt)[1];
+  process.publish(newest);
+  const PersistStatus status = process.persist(newest);
+  process.cache.checkInvariants();
+  const uint32_t whole = static_cast<uint32_t>(newestPrompt.size());
+  if (byUse) {
+    require(status == PersistStatus::Durable, rule + "the copy ahead of the conversation used last found no room");
+    require(resumedAfterARestart(process, newestPrompt) == whole,
+            rule + "a restart did not resume the conversation used last whole");
+    require(resumedAfterARestart(process, oldestPrompt) == 0,
+            rule + "the conversation used longest ago did not give way");
+    require(resumedAfterARestart(process, olderPrompt) == olderPrompt.size(),
+            rule + "a conversation the copy did not need gave way");
+  } else {
+    require(status == PersistStatus::Refused, rule + "the copy ahead took a resident conversation's point");
+    require(resumedAfterARestart(process, oldestPrompt) == oldestPrompt.size() &&
+                resumedAfterARestart(process, olderPrompt) == olderPrompt.size() &&
+                resumedAfterARestart(process, newestPrompt) == 0,
+            rule + "a restart did not resume the two points before the refused one whole");
+  }
+}
+
+// 0ics (SPLASH_0ICS_CACHE_BY_USE): a copy ahead never takes the room of a conversation used after its own. The two
+// conversations on the SSD are used after the third is cached: its point is refused, and a restart resumes the two
+// whole and the third at nothing.
+void testACopyAheadByUseNeverTakesAConversationUsedLater() {
+  Process process(true);
+  process.cache.setGiveWayByUse(true);
+  process.tier.capacity = 6;
+  process.shelf->capacity = 2;
+  const std::vector<uint32_t> firstPrompt = promptOf(1000, 3), secondPrompt = promptOf(2000, 3),
+                              olderPrompt = promptOf(3000, 2);
+  const uint64_t first = process.cachePrompt(1, firstPrompt)[2];
+  process.publish(first);
+  const uint64_t second = process.cachePrompt(2, secondPrompt)[2];
+  process.publish(second);
+  require(process.persist(first) == PersistStatus::Durable && process.persist(second) == PersistStatus::Durable,
+          "fixture: the two points did not fill the quota");
+  const uint64_t older = process.cachePrompt(3, olderPrompt)[1];
+  process.publish(older);
+  // A turn of each: a request resumes its conversation's point and ends, as a server's request does, so that its
+  // whole chain was used after the third.
+  uint64_t request = 3;
+  for (const std::vector<uint32_t> *prompt : {&firstPrompt, &secondPrompt}) {
+    std::vector<uint32_t> asked = *prompt;
+    asked.push_back(7);
+    process.cache.beginRequest(++request);
+    {
+      const CacheLookup lookup = process.cache.lookup(asked, {});
+      require(lookup.state && process.cache.restoreRequest(request, lookup).granted(),
+              "fixture: a turn did not resume its conversation");
+    }
+    process.tier.complete();
+    static_cast<void>(process.cache.pollTransfers());
+    process.cache.endRequest(request);
+  }
+  require(process.persist(older) == PersistStatus::Refused,
+          "the copy ahead of the conversation used longest ago took the room of one used later");
+  process.cache.checkInvariants();
+  const uint32_t firstResumed = resumedAfterARestart(process, firstPrompt),
+                 secondResumed = resumedAfterARestart(process, secondPrompt),
+                 olderResumed = resumedAfterARestart(process, olderPrompt);
+  require(firstResumed == firstPrompt.size() && secondResumed == secondPrompt.size() && olderResumed == 0,
+          "a restart did not resume the two conversations used later whole and nothing of the older one: " +
+              std::to_string(firstResumed) + ", " + std::to_string(secondResumed) + " and " +
+              std::to_string(olderResumed) + " tokens");
+}
+
+// 0ics (SPLASH_0ICS_CACHE_BY_USE): the chain a queued request restores never gives way, though its conversation is
+// the one used longest ago: the next one by use gives way instead.
+void testACopyAheadByUseKeepsTheChainAQueuedRequestRestores() {
+  Process process(true);
+  process.cache.setGiveWayByUse(true);
+  process.tier.capacity = 6;
+  process.shelf->capacity = 2;
+  const std::vector<uint32_t> queuedPrompt = promptOf(1000, 3), olderPrompt = promptOf(2000, 3),
+                              newestPrompt = promptOf(3000, 2);
+  const uint64_t queued = process.cachePrompt(1, queuedPrompt)[2];
+  process.publish(queued);
+  const uint64_t older = process.cachePrompt(2, olderPrompt)[2];
+  process.publish(older);
+  require(process.persist(queued) == PersistStatus::Durable && process.persist(older) == PersistStatus::Durable,
+          "fixture: the two points did not fill the quota");
+  std::vector<uint32_t> asked = queuedPrompt;
+  asked.push_back(7);
+  const CacheProbe waiting = process.cache.probe(asked, {});
+  process.cache.setWantedChains({waiting.restoredChain()});
+  const uint64_t newest = process.cachePrompt(3, newestPrompt)[1];
+  process.publish(newest);
+  const PersistStatus status = process.persist(newest);
+  process.cache.setWantedChains({});
+  process.cache.checkInvariants();
+  require(status == PersistStatus::Durable, "the copy ahead found no room past the queued chain");
+  require(resumedAfterARestart(process, queuedPrompt) == queuedPrompt.size(),
+          "the chain a queued request restores gave way");
+  require(resumedAfterARestart(process, olderPrompt) == 0, "the next conversation by use did not give way");
+  require(resumedAfterARestart(process, newestPrompt) == newestPrompt.size(),
+          "a restart did not resume the conversation used last whole");
+}
+
+// 0ics (SPLASH_0ICS_CACHE_BY_USE): after a restart a point lies on the SSD alone (rank 2). A conversation used after
+// it is copied ahead into a full quota: the point used before gives way, and the next restart resumes the new
+// conversation whole and the old one at nothing.
+void testACopyAheadByUseTakesAPointOnTheSsdAloneUsedBefore() {
+  const std::vector<uint32_t> oldPrompt = promptOf(1000, 3), newPrompt = promptOf(3000, 2);
+  Process earlier(true);
+  const uint64_t old = earlier.cachePrompt(1, oldPrompt)[2];
+  earlier.publish(old);
+  require(earlier.persist(old) == PersistStatus::Durable, "fixture: the first point was not copied");
+  Process process(true);
+  process.cache.setGiveWayByUse(true);
+  process.tier.capacity = 3;
+  process.shelf->capacity = 1;
+  const CacheAdoption adoption = process.adopt(earlier.kvLabels(), earlier.stateLabels());
+  require(adoption.blocks == 3 && adoption.states == 1 && !process.cache.stateResident(old),
+          "fixture: the restart did not take the point back on the SSD alone");
+  const uint64_t fresh = process.cachePrompt(2, newPrompt)[1];
+  process.publish(fresh);
+  require(process.persist(fresh) == PersistStatus::Durable,
+          "the copy ahead did not take the room of the point on the SSD used before it");
+  process.cache.checkInvariants();
+  require(resumedAfterARestart(process, newPrompt) == newPrompt.size() &&
+              resumedAfterARestart(process, oldPrompt) == 0,
+          "the next restart did not resume the new conversation whole and nothing of the old one");
+}
+
 // A copy ahead never takes the room of an only copy: a point the state file has no room for is
 // refused, and so is one whose room only a prefix memory no longer holds could give. A point's chain
 // is copied before its state, so a refused point leaves only copies of what memory holds, in room
@@ -2759,6 +2915,11 @@ int main() {
     testOldestPointGoes();
     testAPointAQueuedRequestRestoresStays();
     testAFullQuotaRefusesANewPointRatherThanRotate();
+    testAFullQuotaGivesWayToTheConversationUsedLast(true);
+    testAFullQuotaGivesWayToTheConversationUsedLast(false);
+    testACopyAheadByUseNeverTakesAConversationUsedLater();
+    testACopyAheadByUseKeepsTheChainAQueuedRequestRestores();
+    testACopyAheadByUseTakesAPointOnTheSsdAloneUsedBefore();
     testPointKeepsItsChainWhileItsStateIsWritten();
     testAdoptionTrimsToTheLimit();
     testLowerLimitKeepsCopiesInUse();

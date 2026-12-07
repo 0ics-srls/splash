@@ -412,7 +412,11 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # lane free to run, which keeps no retry time (Engine::tick). 35,212 adds 6 for
 # a lane's window-part read that has not started when a failed read poisons
 # its block, which fails with it (Cache::pollTierTransfers).
-ENGINE_LINE_BUDGET = 35_212
+# 35,279 adds 67, raised by the 0ics fork on 2026-12-08, for the persistent
+# cache's order by use at a full quota behind SPLASH_0ICS_CACHE_BY_USE
+# (Cache::setGiveWayByUse, aheadWorth, ownChain, nextDiskReplacement) and the
+# one reader of the fork's switches (EnvironmentFlag0ics.hpp).
+ENGINE_LINE_BUDGET = 35_279
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
