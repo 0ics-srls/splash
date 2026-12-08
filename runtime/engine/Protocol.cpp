@@ -859,6 +859,15 @@ ProtocolResult<ClientMessage> decodeRequest(std::vector<uint8_t> &&payload,
         requestIssue(IssueCode::InvalidPayloadLength, request.requestId,
                      "prompt count does not match the binary token payload"));
   }
+  // 0ics: a count the frame's bytes cannot hold sizes nothing; with no
+  // ceiling on image spans (SPLASH_0ICS_NO_IMAGE_LIMITS) only the frame
+  // bounds it. A span is six u32 and two u64.
+  constexpr uint64_t kImageSpanBytes = 6 * sizeof(uint32_t) + 2 * sizeof(uint64_t);
+  if (uint64_t{imageSpanCount} * kImageSpanBytes > reader.remaining()) {
+    return failure<ClientMessage>(
+        requestIssue(IssueCode::InvalidPayloadLength, request.requestId,
+                     "image span payload is malformed"));
+  }
   request.imageSpans.resize(imageSpanCount);
   uint64_t pixelBytes = 0;
   for (ImageSpan &span : request.imageSpans) {

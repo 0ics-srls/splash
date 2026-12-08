@@ -1,8 +1,10 @@
 #include "engine/Bootstrap.hpp"
 #include "StderrLine.hpp"
+#include "engine/EnvironmentFlag0ics.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <span>
 #include <sstream>
@@ -112,8 +114,10 @@ StartupRetryWindow::retryUntil(const RuntimeBootstrapReport &failure,
 }
 
 protocol::ProtocolLimits protocolLimitsFor(
-    const model::ModelCapabilities &capabilities, uint32_t maxContext) noexcept {
+    const model::ModelCapabilities &capabilities, uint32_t maxContext, bool noImageLimits) noexcept {
   protocol::ProtocolLimits limits;
+  if (noImageLimits)
+    limits.maxImageSpans = std::numeric_limits<uint32_t>::max();
   limits.maxPromptTokens = maxContext;
   limits.maxLogicalOutputTokens = maxContext;
   limits.maxTokenBatch = model::ExecutionLimits::maximumStepTokens;
@@ -504,8 +508,10 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
   }
   // The parser and engine consume the same resolved ceiling. In automatic
   // mode it cannot be known until resource planning has measured the device.
+  // 0ics: the engine inherits the server's environment, so both read the same switch.
   const protocol::ProtocolLimits limits = protocolLimitsFor(
-      config.resources.model.capabilities, config.nativeLoop.engine.maxContext);
+      config.resources.model.capabilities, config.nativeLoop.engine.maxContext,
+      environmentFlag("SPLASH_0ICS_NO_IMAGE_LIMITS", std::getenv("SPLASH_0ICS_NO_IMAGE_LIMITS")));
   const protocol::ReadyEvent ready =
       readyEventFor(config.resources.model, config.nativeLoop.engine, limits,
                     resources->memoryPlan().breakdown().maximumBatchWidth);

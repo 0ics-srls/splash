@@ -109,10 +109,12 @@ inline constexpr auto kStartupMemoryRecoveryPoll = std::chrono::seconds(1);
 
 // The wire limits of a model served with maxContext tokens: prompts and
 // outputs up to the context, the engine's step and draft query rows, and a
-// mask row per draft query and the anchor.
+// mask row per draft query and the anchor. 0ics: with noImageLimits
+// (SPLASH_0ICS_NO_IMAGE_LIMITS) any number of image spans, the context being
+// their only ceiling.
 [[nodiscard]] protocol::ProtocolLimits
 protocolLimitsFor(const model::ModelCapabilities &capabilities,
-                  uint32_t maxContext) noexcept;
+                  uint32_t maxContext, bool noImageLimits = false) noexcept;
 
 // What a model served under `engine` and `limits` (protocolLimitsFor) on `lanes` lanes announces in Ready.
 [[nodiscard]] protocol::ReadyEvent readyEventFor(

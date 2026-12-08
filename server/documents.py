@@ -1,9 +1,11 @@
 """Prepare PDF pages as text and images for the existing vision prompt path."""
 
 import base64
+import dataclasses
 import hashlib
 import io
 import math
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -11,7 +13,7 @@ from contextlib import closing, nullcontext
 from dataclasses import asdict, dataclass
 
 from .errors import APIError
-from .images import base64_limit, decode_base64
+from .images import base64_limit, decode_base64, image_limits
 from .lru import LRUCache
 from .protocol import MAX_IMAGE_SPANS
 
@@ -27,12 +29,37 @@ CACHE_ENTRIES = 16
 PDF_DATA_URL_PREFIX = "data:application/pdf;base64,"
 
 
+def _ceiling(limit: int | None) -> int:
+    """0ics: a limit of image_limits(), None (SPLASH_0ICS_NO_IMAGE_LIMITS) as
+    one no request reaches."""
+    return sys.maxsize if limit is None else limit
+
+
+def pdf_bytes_limit() -> int:
+    """The most bytes a PDF may have."""
+    return _ceiling(image_limits().document_bytes)
+
+
+def pdf_pages_limit() -> int:
+    """The most pages a PDF, and a request's PDFs together, may have."""
+    return _ceiling(image_limits().pages)
+
+
+def request_document_bytes() -> int:
+    """The most bytes a request's PDFs and their rendered pages may share."""
+    return (
+        MAX_REQUEST_DOCUMENT_BYTES
+        if image_limits().document_bytes is not None
+        else sys.maxsize
+    )
+
+
 @dataclass(slots=True)
 class DocumentBudget:
     # The request's deadline; math.inf when it has none.
     deadline: float
-    remaining_bytes: int = MAX_REQUEST_DOCUMENT_BYTES
-    remaining_pages: int = MAX_PAGES
+    remaining_bytes: int = dataclasses.field(default_factory=request_document_bytes)
+    remaining_pages: int = dataclasses.field(default_factory=pdf_pages_limit)
     # A context manager under which the request holds no preparation slot,
     # to wait for and use the PDF worker; none to give back outside
     # preparation.
@@ -77,6 +104,9 @@ class RenderLimits:
     rendered_bytes: int
     request_bytes: int
     request_pages: int
+    # 0ics: a PDF's bytes at most, which the worker, started with no
+    # environment, cannot read from SPLASH_0ICS_NO_IMAGE_LIMITS itself.
+    pdf_bytes: int = MAX_PDF_BYTES
 
 
 # One bounded PDF worker runs at a time. A request decodes, hashes and looks
@@ -93,12 +123,13 @@ def _render(payload, budget):
     from .document_worker import render
 
     limits = RenderLimits(
-        MAX_PAGES,
+        pdf_pages_limit(),
         MAX_PAGE_PIXELS,
         MAX_TEXT_CHARACTERS,
         MAX_RENDERED_BYTES,
         budget.remaining_bytes,
         budget.remaining_pages,
+        pdf_bytes_limit(),
     )
     values = render(payload, asdict(limits), budget.remaining_time())
     pages = tuple(Page(**value) for value in values)
@@ -202,7 +233,7 @@ def _pages(encoded, budget):
         payload = decode_base64(encoded)
     except ValueError as error:
         raise APIError(400, "PDF data is not valid base64") from error
-    if len(payload) > MAX_PDF_BYTES:
+    if len(payload) > pdf_bytes_limit():
         raise APIError(400, "PDF document exceeds the size limit")
     budget.charge(len(payload))
     key = hashlib.sha256(payload).digest()
@@ -309,6 +340,6 @@ def checked_file(file):
         if not data.startswith(PDF_DATA_URL_PREFIX):
             raise APIError(400, "only application/pdf file data is supported")
         data = data[len(PDF_DATA_URL_PREFIX) :]
-    if len(data) > base64_limit(MAX_PDF_BYTES):
+    if len(data) > base64_limit(pdf_bytes_limit()):
         raise APIError(400, "PDF document exceeds the size limit")
     return data

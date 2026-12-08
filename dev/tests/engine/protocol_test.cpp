@@ -22,6 +22,19 @@
 #include <variant>
 #include <vector>
 
+#include <cstdlib>
+#include <new>
+
+// 0ics: a single allocation past this thread's ceiling fails, as one sized by
+// a count a frame declares but does not carry must never be made.
+static thread_local size_t allocationCeiling = SIZE_MAX;
+void *operator new(size_t size) {
+  if (size > allocationCeiling) throw std::bad_alloc();
+  if (void *memory = std::malloc(size ? size : 1)) return memory;
+  throw std::bad_alloc();
+}
+void operator delete(void *memory) noexcept { std::free(memory); }
+
 namespace {
 
 using namespace splash::protocol;
@@ -870,6 +883,37 @@ void testPromptAndImageSpanRejections() {
   CHECK(test, validateLimits(none).has_value());
 }
 
+// 0ics: with no ceiling on image spans (SPLASH_0ICS_NO_IMAGE_LIMITS), a count
+// the frame's bytes cannot hold is a short payload, refused before anything
+// is sized by it: 4,000,000,000 spans declared, the bytes of two carried.
+void testADeclaredImageSpanCountPastTheFrameIsRefused() {
+  constexpr std::string_view test = "declared image span count past the frame";
+  const RequestFrame image = exampleImageRequest();
+  RequestFrame twoImages = image;
+  twoImages.imageSpans.push_back(image.imageSpans[0]);
+  twoImages.imagePixels.resize(2 * image.imagePixels.size());
+  twoImages.imageSpans[0].offset = 0;
+  ProtocolLimits unlimited = kLimits;
+  unlimited.maxImageSpans = UINT32_MAX;
+  CHECK(test, static_cast<bool>(decodeClient(peer::serialize(twoImages), unlimited)));
+  std::vector<uint8_t> wire = peer::serialize(twoImages);
+  // The count follows the request id, priority, constraint, both deadlines,
+  // the output tokens and the prompt count: 34 bytes into the payload.
+  constexpr size_t countAt = kFrameHeaderBytes + 34;
+  auto countIn = [&] {
+    return uint32_t{wire[countAt]} | uint32_t{wire[countAt + 1]} << 8 | uint32_t{wire[countAt + 2]} << 16 |
+           uint32_t{wire[countAt + 3]} << 24;
+  };
+  CHECK(test, countIn() == 2);
+  constexpr uint32_t declared = 4'000'000'000U;
+  for (size_t byte = 0; byte < 4; ++byte) wire[countAt + byte] = static_cast<uint8_t>(declared >> (8 * byte));
+  CHECK(test, countIn() == declared);
+  allocationCeiling = size_t{1} << 30;
+  auto decoded = decodeClient(wire, unlimited);
+  allocationCeiling = SIZE_MAX;
+  CHECK(test, !decoded && decoded.issue->code == IssueCode::InvalidPayloadLength);
+}
+
 // The sampling parameters are one block after the image span count:
 // temperature, top_p, top_k, the presence, frequency and repetition
 // penalties, min_p and the seed. A request takes any top_k and is refused a
@@ -1304,6 +1348,7 @@ int main(int argc, char **argv) {
     testTruncationAtEveryBoundary();
     testMalformedPayloadClassification();
     testPromptAndImageSpanRejections();
+    testADeclaredImageSpanCountPastTheFrameIsRefused();
     testSamplingBlock();
     testRequestFlags();
     testThinkingBudget();

@@ -372,8 +372,8 @@ class Frontend:
             for part in message["content"]
             if part.get("type") == "image_url"
         ]
-        limit = wire.MAX_IMAGE_SPANS
-        if len(parts) > limit:
+        limit = image_input.image_limits().images
+        if limit is not None and len(parts) > limit:
             raise APIError(400, f"requests support at most {limit} images")
         prepared = self.images.request_batch()
         tokens = pixel_bytes = 0

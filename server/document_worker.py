@@ -299,7 +299,7 @@ def render(payload, limits, remaining):
 
 
 def main():
-    from .documents import MAX_PDF_BYTES, DocumentBudget, RenderLimits, render_pages
+    from .documents import DocumentBudget, RenderLimits, render_pages
 
     limits = RenderLimits(**json.loads(sys.argv[1]))
     duration = float(sys.argv[2])
@@ -315,8 +315,11 @@ def main():
         remaining_pages=limits.request_pages,
     )
     try:
-        payload = sys.stdin.buffer.read(MAX_PDF_BYTES + 1)
-        if len(payload) > MAX_PDF_BYTES:
+        # 0ics: the limit SPLASH_0ICS_NO_IMAGE_LIMITS asks for, in the limits
+        # the server sends (this process has no environment).
+        limit = limits.pdf_bytes
+        payload = sys.stdin.buffer.read(limit + 1 if limit < sys.maxsize else -1)
+        if len(payload) > limit:
             raise APIError(400, "PDF document exceeds the size limit")
         pages = render_pages(payload, budget, limits)
         result = {"pages": [asdict(page) for page in pages]}

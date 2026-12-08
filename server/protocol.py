@@ -16,6 +16,8 @@ from dataclasses import dataclass, fields
 from enum import IntEnum, IntFlag
 from typing import TypeAlias
 
+from .images import image_limits
+
 PROTOCOL_VERSION = 17
 # A frame is its header, the magic, the protocol version, the frame type and
 # the payload length, then the payload.
@@ -887,7 +889,9 @@ def _validated_request(
             raise ValueError("logical max output token count exceeds its limit")
         if not prompt or len(prompt) > MAX_PROMPT_TOKENS:
             raise ValueError("prompt token count exceeds its limit")
-        if len(request.image_spans) > MAX_IMAGE_SPANS:
+        # 0ics: SPLASH_0ICS_NO_IMAGE_LIMITS lifts the count.
+        image_spans = image_limits().images
+        if image_spans is not None and len(request.image_spans) > image_spans:
             raise ValueError("image span count exceeds its limit")
     except ValueError as error:
         _fail_request(IssueCode.LIMIT_EXCEEDED, str(error), request_id)

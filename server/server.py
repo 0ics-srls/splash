@@ -44,7 +44,6 @@ from .constraints import (
     validate_tokenizer,
 )
 from .diagnostics import console_stats, log_unexpected, print_request, print_status
-from .documents import MAX_PAGES, MAX_PDF_BYTES
 from .errors import (
     OPENAI_ERRORS,
     RETRY_STATUSES,
@@ -62,7 +61,7 @@ from .http_security import (
     socket_hosts,
     validate_headers,
 )
-from .images import MAX_ASPECT, MAX_IMAGE_BYTES
+from .images import image_limits
 from .latency import RequestLatency
 from .metrics import prometheus_metrics
 from .origins import ANY_ORIGIN
@@ -73,7 +72,6 @@ from .output import (
     unmark,
     validate_response_content,
 )
-from .protocol import MAX_IMAGE_SPANS
 from .thinking import ThinkingCodec, ThinkingKeyError, load_thinking_key
 
 # Request bodies held at once, from upload through preparation and, for what
@@ -595,14 +593,15 @@ class FrontendHandler(BaseHTTPRequestHandler):
         against before it sends: its bytes (--max-request-size); its images,
         a PDF's pages counted among them; an image's bytes and its longer
         side over its shorter; a PDF's bytes, which the request's PDFs share,
-        and its pages."""
+        and its pages. 0ics: null for a limit SPLASH_0ICS_NO_IMAGE_LIMITS lifts."""
+        limits = image_limits()
         return {
             "request_bytes": self.server.max_request_bytes,
-            "images": MAX_IMAGE_SPANS,
-            "image_bytes": MAX_IMAGE_BYTES,
-            "image_aspect": MAX_ASPECT,
-            "pdf_bytes": MAX_PDF_BYTES,
-            "pdf_pages": MAX_PAGES,
+            "images": limits.images,
+            "image_bytes": limits.image_bytes,
+            "image_aspect": limits.aspect,
+            "pdf_bytes": limits.document_bytes,
+            "pdf_pages": limits.pages,
         }
 
     def _get_models(self):
@@ -1422,6 +1421,12 @@ def main():
         if app := os.environ.get("SPLASH_APP_PID"):
             _stop_with(int(app))
         _raise_descriptor_limit()
+        # 0ics: a SPLASH_0ICS_NO_IMAGE_LIMITS other than 0 or 1 stops the start
+        # here, before the server binds, naming the variable.
+        try:
+            image_limits()
+        except ValueError as error:
+            raise OptionError(str(error)) from None
         # Bind before loading the tokenizer or model so duplicates fail early.
         # Activate only after the runtime is ready, keeping a partially started
         # service from receiving requests.

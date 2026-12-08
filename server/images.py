@@ -11,10 +11,11 @@ import base64
 import hashlib
 import io
 import math
+import os
 import re
 import struct
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from .lru import LRUCache
@@ -52,6 +53,43 @@ IMAGE_FORMATS = ("JPEG", "PNG", "WEBP", "GIF")
 
 class ImageError(ValueError):
     pass
+
+
+# 0ics: SPLASH_0ICS_NO_IMAGE_LIMITS. Unset or 0, a request's images and PDFs
+# take upstream's limits; 1 lifts them, the context being their only ceiling.
+NO_IMAGE_LIMITS = "SPLASH_0ICS_NO_IMAGE_LIMITS"
+
+
+@dataclass(frozen=True, slots=True)
+class ImageLimits:
+    """What a request's images and PDFs may be; None for no limit."""
+
+    images: int | None
+    pages: int | None
+    image_bytes: int | None
+    document_bytes: int | None
+    aspect: int | None
+
+
+def image_limits(environ: Mapping[str, str] = os.environ) -> ImageLimits:
+    """The limits SPLASH_0ICS_NO_IMAGE_LIMITS in `environ` asks for; a value
+    other than 0 or 1 is a ValueError naming the variable."""
+    value = environ.get(NO_IMAGE_LIMITS)
+    if value == "1":
+        return ImageLimits(None, None, None, None, None)
+    if value not in (None, "0"):
+        raise ValueError(f'{NO_IMAGE_LIMITS} is "{value}": it takes 0 (off) or 1 (on)')
+    # Imported here: both modules import this one.
+    from .documents import MAX_PAGES, MAX_PDF_BYTES
+    from .protocol import MAX_IMAGE_SPANS
+
+    return ImageLimits(
+        MAX_IMAGE_SPANS,
+        MAX_PAGES,
+        MAX_IMAGE_BYTES,
+        MAX_PDF_BYTES,
+        MAX_ASPECT,
+    )
 
 
 # What Anthropic's API says of an image it cannot process. Its clients act on
@@ -113,13 +151,14 @@ def decode_data_url(url) -> bytes:
     header, _, encoded = url.partition(",")
     if ";base64" not in header:
         raise ImageError("image data URLs must be base64-encoded")
-    if len(encoded) > base64_limit(MAX_IMAGE_BYTES):
+    limit = image_limits().image_bytes
+    if limit is not None and len(encoded) > base64_limit(limit):
         raise ImageError("image exceeds the size limit")
     try:
         raw = decode_base64(encoded)
     except (ValueError, TypeError) as error:
         raise ImageError("image data URL is not valid base64") from error
-    if len(raw) > MAX_IMAGE_BYTES:
+    if limit is not None and len(raw) > limit:
         raise ImageError("image exceeds the size limit")
     return raw
 
@@ -137,8 +176,9 @@ def smart_resize(height: int, width: int, max_pixels: int) -> tuple[int, int]:
         raise ImageError("image dimensions must be positive")
     if not MIN_PIXELS <= max_pixels <= MAX_PIXELS:
         raise ImageError("invalid image pixel budget")
-    if max(height, width) / min(height, width) > MAX_ASPECT:
-        raise ImageError(f"absolute aspect ratio must be at most {MAX_ASPECT}")
+    aspect = image_limits().aspect
+    if aspect is not None and max(height, width) / min(height, width) > aspect:
+        raise ImageError(f"absolute aspect ratio must be at most {aspect}")
     h_bar = round(height / FACTOR) * FACTOR
     w_bar = round(width / FACTOR) * FACTOR
     if h_bar * w_bar > max_pixels:

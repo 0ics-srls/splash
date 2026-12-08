@@ -415,8 +415,10 @@ NOTE_ALLOWANCE: dict[str, int] = {
 # 35,279 adds 67, raised by the 0ics fork on 2026-12-08, for the persistent
 # cache's order by use at a full quota behind SPLASH_0ICS_CACHE_BY_USE
 # (Cache::setGiveWayByUse, aheadWorth, ownChain, nextDiskReplacement) and the
-# one reader of the fork's switches (EnvironmentFlag0ics.hpp).
-ENGINE_LINE_BUDGET = 35_279
+# one reader of the fork's switches (EnvironmentFlag0ics.hpp). 35,296 adds 17
+# more on 2026-12-08 for SPLASH_0ICS_NO_IMAGE_LIMITS (protocolLimitsFor, and
+# the request decoder refusing a span count its frame cannot hold).
+ENGINE_LINE_BUDGET = 35_296
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(

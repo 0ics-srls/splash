@@ -750,6 +750,22 @@ void testProtocolLimitsFollowTheModel() {
           "the protocol limits do not follow the model and the served context");
 }
 
+// 0ics: with SPLASH_0ICS_NO_IMAGE_LIMITS the engine takes any number of image
+// spans (the context is the only ceiling); without it, upstream's 64. Every
+// one of them is a valid set of limits.
+void testProtocolLimitsTakeAnyNumberOfImagesWhenAsked() {
+  model::ModelCapabilities capabilities;
+  capabilities.vocabularySize = 248320;
+  const protocol::ProtocolLimits unlimited = protocolLimitsFor(capabilities, 4096, true);
+  const protocol::ProtocolLimits limited = protocolLimitsFor(capabilities, 4096, false);
+  const protocol::ProtocolLimits upstream = protocolLimitsFor(capabilities, 4096);
+  require(unlimited.maxImageSpans == UINT32_MAX && limited.maxImageSpans == 64 && upstream.maxImageSpans == 64,
+          "the image span limit does not follow SPLASH_0ICS_NO_IMAGE_LIMITS");
+  require(!protocol::validateLimits(unlimited) && !protocol::validateLimits(limited) &&
+              !protocol::validateLimits(upstream),
+          "a protocol limit with or without images is not valid");
+}
+
 // Ready says what the start serves: the engine's lanes, the context it
 // resolved, vision iff it admits images, and the target's vocabulary, stop
 // tokens and mask rows, which the server sizes its constraints by.
@@ -884,6 +900,7 @@ int main() {
     testTheSplitRestoresItsRunwayPages();
     testStartupRetryWindowOpensAtFirstFailure();
     testProtocolLimitsFollowTheModel();
+    testProtocolLimitsTakeAnyNumberOfImagesWhenAsked();
     testReadyEventForTheServedModel();
     testStartFailuresAreClassed();
     testAStartCommandOutOfMemoryIsCommandMemoryAndNotRetried();
