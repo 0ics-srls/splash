@@ -21,9 +21,15 @@ KEY = pathlib.Path.home() / "local-ai" / "config" / "omlx-api-key"
 
 
 def sources() -> list[pathlib.Path]:
-    found = sorted(path for path in (ROOT / ".venv" / "lib").rglob("numpy/**/*.py") if path.stat().st_size > 20000)
+    found = sorted(
+        path
+        for path in (ROOT / ".venv" / "lib").rglob("numpy/**/*.py")
+        if path.stat().st_size > 20000
+    )
     if not found:
-        raise SystemExit("conversazioni-0ics: no numpy sources in .venv (run make install-development first)")
+        raise SystemExit(
+            "conversazioni-0ics: no numpy sources in .venv (run make install-development first)"
+        )
     return found
 
 
@@ -40,39 +46,70 @@ def text(files: list[pathlib.Path], start: int, characters: int) -> str:
 
 
 def body(files: list[pathlib.Path], model: str, step: str) -> dict[str, object]:
-    system = "Sei un assistente di programmazione. Rispondi in una riga.\n" + text(files, 0, 20000)
+    system = "Sei un assistente di programmazione. Rispondi in una riga.\n" + text(
+        files, 0, 20000
+    )
     if step == "A":
-        content = "Leggi questi file.\n" + text(files, 5, 440000) + "\nQuanti file hai letto? Solo il numero."
+        content = (
+            "Leggi questi file.\n"
+            + text(files, 5, 440000)
+            + "\nQuanti file hai letto? Solo il numero."
+        )
     elif step == "B":
-        content = ("Riassunto della conversazione precedente: abbiamo letto dei file di numpy.\n"
-                   + text(files, 60, 200000) + "\nQuanti file nuovi? Solo il numero.")
+        content = (
+            "Riassunto della conversazione precedente: abbiamo letto dei file di numpy.\n"
+            + text(files, 60, 200000)
+            + "\nQuanti file nuovi? Solo il numero."
+        )
     elif step == "C":
-        content = "Altro lavoro.\n" + text(files, 100, 560000) + "\nQuanti file? Solo il numero."
+        content = (
+            "Altro lavoro.\n"
+            + text(files, 100, 560000)
+            + "\nQuanti file? Solo il numero."
+        )
     else:
         raise SystemExit(f"conversazioni-0ics: unknown step {step} (A, B, C)")
-    return {"model": model, "max_tokens": 30, "system": system, "messages": [{"role": "user", "content": content}]}
+    return {
+        "model": model,
+        "max_tokens": 30,
+        "system": system,
+        "messages": [{"role": "user", "content": content}],
+    }
 
 
 def megabytes(folder: str) -> str:
-    return subprocess.run(["du", "-sm", folder], capture_output=True, text=True, check=True).stdout.split()[0]
+    return subprocess.run(
+        ["du", "-sm", folder], capture_output=True, text=True, check=True
+    ).stdout.split()[0]
 
 
 def main() -> None:
     if len(sys.argv) < 5:
-        raise SystemExit("usage: conversazioni-0ics.py <port> <model> <cache folder> <step>...")
+        raise SystemExit(
+            "usage: conversazioni-0ics.py <port> <model> <cache folder> <step>..."
+        )
     port, model, folder, steps = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
     key = KEY.read_text().strip()
     files = sources()
     for step in steps:
         request = urllib.request.Request(
-            f"http://127.0.0.1:{port}/v1/messages", data=json.dumps(body(files, model, step)).encode(),
-            headers={"content-type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01"})
+            f"http://127.0.0.1:{port}/v1/messages",
+            data=json.dumps(body(files, model, step)).encode(),
+            headers={
+                "content-type": "application/json",
+                "x-api-key": key,
+                "anthropic-version": "2023-06-01",
+            },
+        )
         start = time.time()
         with urllib.request.urlopen(request, timeout=3600) as response:
             usage = json.load(response)["usage"]
         seconds = time.time() - start
-        print(f"{step}: {seconds:.1f} s, input {usage.get('input_tokens')}, read from the cache "
-              f"{usage.get('cache_read_input_tokens') or 0}, cache on disk {megabytes(folder)} MiB", flush=True)
+        print(
+            f"{step}: {seconds:.1f} s, input {usage.get('input_tokens')}, read from the cache "
+            f"{usage.get('cache_read_input_tokens') or 0}, cache on disk {megabytes(folder)} MiB",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":
