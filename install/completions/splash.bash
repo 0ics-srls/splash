@@ -37,7 +37,14 @@ _splash() {
             # readline treat these candidates as file names: quoted, with a
             # directory's ending in '/'. Bash 3.2 has no compopt, and complete's
             # filenames option would treat model IDs so too, escaping their ':'.
-            compgen -f -- "$prefix" > /dev/null
+            # 0ics: Bash 5.3 no longer takes the hint from compgen: compopt,
+            # Bash 4 and later, marks only this completion's candidates (and
+            # says nothing when called outside a completion).
+            if type compopt > /dev/null 2>&1; then
+                compopt -o filenames 2> /dev/null
+            else
+                compgen -f -- "$prefix" > /dev/null
+            fi
             while IFS= read -r target; do
                 COMPREPLY[${#COMPREPLY[@]}]=$value_prefix$target
             done < <(compgen -f -- "$prefix")
