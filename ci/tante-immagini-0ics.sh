@@ -12,7 +12,7 @@ for count in "$@"; do
 done
 port=8197
 model=local/qwen4-35b-a3b-oq8
-weights=/Volumes/MacII/local-ai.noindex/prova-qwen4-omlx
+weights=$HOME/local-ai/models.noindex/mlx   # i pesi in servizio (collegamenti a MacII/modelli/qwen4, dall'8/12)
 external=/Volumes/MacII/local-ai.noindex/prove-splash
 # A new cache folder per run: a run again needs no folder removed by hand.
 cache=$external/tante-immagini/$(date +%Y%m%d-%H%M%S)
@@ -53,8 +53,8 @@ log=$work/logs/tante-immagini.log
 : > "$log"
 SPLASH_API_KEY=$(cat "$key") SPLASH_0ICS_NO_IMAGE_LIMITS=1 SPLASH_DATA_DIR=$work/data HF_HOME=$work/hf \
   HF_HUB_OFFLINE=1 TMPDIR=$external/tmp/ \
-  ./splash serve --offline --model "$model" --model-dir "$weights/models/qwen4-35b-a3b-oQ8-mtp" \
-    --draft-model "$weights/drafter/Qwen4-35B-A3B-Dflash2" --host 127.0.0.1 --port "$port" --no-webui \
+  ./splash serve --offline --model "$model" --model-dir "$weights/Qwen4-35B-A3B-oQ8-mtp" \
+    --draft-model "$weights/Qwen4-35B-A3B-Dflash2" --host 127.0.0.1 --port "$port" --no-webui \
     --max-concurrent-requests 4 --max-context 1M --max-memory 180G --ple-memory off --idle-release off \
     --activations auto --verify-rows all --sampling-default presence_penalty=0 --max-request-size 4G \
     --persistent-cache --cache-dir "$cache" >> "$log" 2>&1 &
