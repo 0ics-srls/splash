@@ -458,7 +458,8 @@ class Frontend:
         without their pixels, which the engine asks for those it encodes
         (_image_pixels): one the image cache remembers is not decoded."""
         urls = media_urls(messages, "image_url")
-        if len(urls) > wire.MAX_IMAGE_SPANS:
+        limit = image_input.image_limits().images
+        if limit is not None and len(urls) > limit:
             raise ImageCountError()
         described = []
         tokens = 0
@@ -493,6 +494,7 @@ class Frontend:
         urls = media_urls(messages, "video_url")
         spans, tokens = len(images), sum(image.tokens for image in images)
         prepared = []
+        limit = image_input.image_limits().images
         for url in urls:
             remaining_request_time(deadline)
             try:
@@ -504,10 +506,10 @@ class Frontend:
                 raise APIError(400, str(error)) from error
             spans += len(video.groups)
             tokens += video.tokens
-            if spans > wire.MAX_IMAGE_SPANS:
+            if limit is not None and spans > limit:
                 raise APIError(
                     400,
-                    f"requests support at most {wire.MAX_IMAGE_SPANS} images and "
+                    f"requests support at most {limit} images and "
                     "pairs of video frames",
                 )
             if check_context and tokens >= self.max_context:

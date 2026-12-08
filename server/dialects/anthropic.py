@@ -8,9 +8,9 @@ from .. import json_codec, request_fields
 from ..chat_messages import field_value, media_content, media_part
 from ..documents import document_parts
 from ..errors import APIError, ContextLengthError, ErrorDialect, oldest_image_named
+from ..images import image_limits
 from ..metrics import timings_dict
 from ..output import BlockSequencer
-from ..protocol import MAX_IMAGE_SPANS
 from ..tool_schema import TAG_NAME_RULE, is_tag_name
 
 
@@ -240,11 +240,11 @@ def _chat(body, thinking_resolver):
     # Anthropic's API names a block it refuses. Claude Code replaces the block
     # named with a note and sends the request again; the count alone ended
     # its session, as every later request holds the same images.
-    images = list(islice(_image_paths(messages), MAX_IMAGE_SPANS + 1))
-    if len(images) > MAX_IMAGE_SPANS:
-        raise APIError(
-            400, f"{images[0]}: requests support at most {MAX_IMAGE_SPANS} images"
-        )
+    limit = image_limits().images
+    if limit is not None:
+        images = list(islice(_image_paths(messages), limit + 1))
+        if len(images) > limit:
+            raise APIError(400, f"{images[0]}: requests support at most {limit} images")
     system = body.get("system")
     system_content = None if system is None else _system_content(system, "system")
     translated = [
