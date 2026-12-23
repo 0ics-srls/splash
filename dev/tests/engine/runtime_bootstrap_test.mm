@@ -858,7 +858,7 @@ void testProtocolLimitsFollowTheModel() {
 }
 
 // 0ics: with SPLASH_0ICS_NO_IMAGE_LIMITS the engine takes any number of image
-// spans (the context is the only ceiling); without it, upstream's 64. Every
+// spans (the context is the only ceiling); without it, upstream's 1024. Every
 // one of them is a valid set of limits.
 void testProtocolLimitsTakeAnyNumberOfImagesWhenAsked() {
   model::ModelCapabilities capabilities;
@@ -866,7 +866,7 @@ void testProtocolLimitsTakeAnyNumberOfImagesWhenAsked() {
   const protocol::ProtocolLimits unlimited = protocolLimitsFor(capabilities, 4096, true);
   const protocol::ProtocolLimits limited = protocolLimitsFor(capabilities, 4096, false);
   const protocol::ProtocolLimits upstream = protocolLimitsFor(capabilities, 4096);
-  require(unlimited.maxImageSpans == UINT32_MAX && limited.maxImageSpans == 64 && upstream.maxImageSpans == 64,
+  require(unlimited.maxImageSpans == UINT32_MAX && limited.maxImageSpans == 1024 && upstream.maxImageSpans == 1024,
           "the image span limit does not follow SPLASH_0ICS_NO_IMAGE_LIMITS");
   require(!protocol::validateLimits(unlimited) && !protocol::validateLimits(limited) &&
               !protocol::validateLimits(upstream),

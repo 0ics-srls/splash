@@ -4769,6 +4769,10 @@ PersistStatus Cache::persist(uint64_t block) {
   if (inFlight && !takesCacheWrites())
     return settled(PersistStatus::Started);
   const PersistStatus state = states_.persist(block, persistent_);
+  // 0ics (setGiveWayByUse): its copy as recent as its chain's above, so that a conversation gives way whole, before
+  // the state of one used after it.
+  if (giveWayByUse_ && state == PersistStatus::Started)
+    states_.refreshCopy(block);
   return settled(inFlight && state == PersistStatus::Durable ? PersistStatus::Started : state);
 }
 

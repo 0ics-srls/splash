@@ -129,7 +129,7 @@ class ImageLimitsTests(HarnessTestCase):
         with switched("1"):
             runtime = FakeRuntime(Plan([[4]]))
             harness = self.harness(
-                runtime, tokenizer=ImagePadTokenizer(), max_context=65536
+                runtime, tokenizer=ImagePadTokenizer(), max_context=131072
             )
             status, _, taken = harness.request(
                 "POST", "/v1/messages", messages_body(1025)

@@ -1040,7 +1040,6 @@ void testADeclaredImageSpanCountPastTheFrameIsRefused() {
   const RequestFrame image = exampleImageRequest();
   RequestFrame twoImages = image;
   twoImages.imageSpans.push_back(image.imageSpans[0]);
-  twoImages.imagePixels.resize(2 * image.imagePixels.size());
   twoImages.imageSpans[0].offset = 0;
   ProtocolLimits unlimited = kLimits;
   unlimited.maxImageSpans = UINT32_MAX;
