@@ -1900,6 +1900,93 @@ and bounds the RMS error it adds over the bf16 tile on dense inputs at 1%, that 
 quantizes once and runs a GEMM per format, and that each of its segments' columns and an up on its
 gate's codes are bitwise their own runs; `gguf-projection-benchmark` times it as `prefill int8`.
 
+Muse Glimmer 1.5's Q4_K projections can take the same tile, opted into with
+`SPLASH_GLIMMER_INT8_PREFILL=1` at load and int8 activations on (`--activations auto`). Q4_K in
+general has eight six-bit scale and minimum pairs a 256-weight block, which the tile's affine
+schedule cannot take; Glimmer's checkpoint repeats one pair across all eight, so each block is
+exactly four affine groups of 64 with `s = d * sc` and `z = -dmin * mn`, its nibbles in `af4g64`'s
+order, and the tile reads the native weights with no second image and decode unchanged. The loader
+marks every unrotated layer projection wholly in Q4_K (`Projection::enableQ4KPrefill`), so the
+arena reserves the codes by format; a projection runs the tile only once every one of its headers
+is checked to repeat its pair, else it keeps its plan. Where the loader compacted the image's Q4_K
+to one fp32 pair a block (`QuantizedSegment::uniformQ4K`, `q4ku`), it checked them already, and the
+tile's `q4ku` instance reads them unstaged, the same products; an image it left whole is checked here
+(`uniformQ4KHeaders`). Glimmer's K-quant walk below never takes `q4ku`. A chunk runs it where
+its grid holds at least `ProjectionCalibration::q4kInt8FromTiles` (16) of its 32 x 32 tiles a GPU
+core (`q4kInt8Fills`), else the plan of bf16 activations, faster there: on the 64-core M5 Ultra
+from 97 rows of the packed QKV, 129 of the attention output and down, and every chunk past the
+decode tiles of gate and up. Over 16384 inputs or more it also keeps that plan where the grid
+spills a short second wave, from 22 to below 30 tiles a core counted in 16-row halves
+(`q4kInt8TailInputs`): down's long threadgroups left a tail that took 2-6% more there, at 209 to
+288 rows. Those runs keep their own persistent cache namespace and Neural Engine calibration.
+
+The same switch has its full-history (NoPE) prefill chunks multiply their attention weights by the
+values in INT8 where they already score INT8 queries (`--kv-format int8`, `--activations auto`):
+`attention_q8q_chunk_kv2_g16_d128_pv8` (`PagedAttention::glimmerInt8PV`), which keeps the part's
+query codes in threadgroup memory beside the weights' codes. Each step of four pages a row rounds
+its weights, each times its token's value scale, to codes from 0 to 127 against the largest of the
+step's 128; the four page products add in INT32 and fold into the FP32 output once, and the
+denominator still sums the FP32 weights. Apple9 runs no prompt chunk in parts and scores no INT8
+queries, so only Apple10 and Apple11 take it. A layer's 1,024-row step took 15% less on the 64-core
+M5 Ultra after 128K and 512K tokens, and cold prefill with the int8 projections 4.2% / 10.2% less
+(`--disable-ane`). The weights' rounding changes logits; those runs take the int8 projections'
+persistent cache namespace.
+
+The same switch moves Glimmer's layer projections of Q8_0 alone, and of af4g64 and af5g64
+alone, onto walks of their own (`Projection::enableGlimmerFormats`). A Q8_0 projection takes
+packed codes (`kernels/common/glimmer_int8.h`): the quantizer writes each 32-row tile's codes as
+consecutive input quads of four rows a word, so a lane's eight weight bytes, as the plane holds
+them, meet their inputs in one K32 product a fragment. af4g64 loads a lane's codes as one vector
+a group, and a mixed affine QKV runs one quantization and a dispatch a format. Every output is
+the stock kernels' bits.
+
+Its projections of Q4_K (of eight scale and minimum pairs a block, as Unsloth's files hold it),
+IQ3_S, IQ3_XXS, Q3_K, Q2_K, Q4_0, Q4_1, Q5_0 and IQ2_XXS alone, in any mix of them, take a
+K-quant walk of their own (`GlimmerKQuant`): each lane decodes its four columns' plane records
+into int8 weight codes in registers, exactly, from the image the loader writes and with no
+second copy, and runs one K32 product a 32-input block. IQ3_S and IQ3_XXS look their grids up,
+and IQ3_XXS and IQ2_XXS their 7-bit sign indices, in a table in threadgroup memory. Each
+block's int32 sums fold into FP32 with the rows' scales times the column's block coefficient.
+Q3_K's code `-(sc - 32)(q - 4)` and Q2_K's `sc q` hold a 16-input sub-block's scale and fit
+int8, so a 64-input group chains in int32 and folds once. A minimum (Q4_K's `-dmin mn`, Q4_1's
+`m`, Q2_K's per 16 inputs) enters once a superblock as a half x half -> float product of the
+minimums, exact halves, against the rows' scales times their blocks' code sums, carried as a
+high and a low half. The quantizer writes the codes in the order the walk reads: the packed
+tiles, the 4-bit linear formats' nibble order with each 32-input block's code sums
+(`gguf_prefill_int8_quantize_nibble`), or Q2_K's packed tiles with each 16-input block's
+(`gguf_prefill_int8_quantize_sixteens`, a second span of the scales in the scratch,
+`LinearConfig::int8Sixteens`); a projection whose formats read two orders, UD-Q2_K_XL's QKV of
+Q4_K and IQ3_XXS, quantizes its rows once for each. Each threadgroup holds one row tile, and
+each segment runs an inlined copy of the walk on its planes: reached through planes selected at
+run time, Q3_K's took 15% more. On the 64-core M5 Ultra at 2,048 rows the walk took 9-22% less
+than the bf16 tile on Glimmer's projections (`gguf-projection-benchmark`, quantization
+included; `GGUF_PROJECTION_Q4K=pairs` keeps a Q4_K block's eight pairs), and 8-25% less at 512.
+Q6_K, NVFP4, Q5_K, Q5_1, IQ4_NL, IQ4_XS, MXFP4, IQ1_S, IQ1_M, IQ2_XS and IQ2_S have no exact
+int8 walk that gains (their walks measured within 4% of the bf16 tile, or their weights do not fit
+int8 exactly). By default the same switch runs them, alone or mixed with Q8_0 and the K-quant
+walk's formats (UD-Q6_K_XL's QKV of Q8_0 and Q6_K, UD-Q3_K_XL's of Q4_K, IQ3_XXS and Q6_K), on
+weights rounded to 8 bits (`GlimmerLossy`, `kernels/common/glimmer_lossy.h`). Before each chunk's
+GEMM a decode pass writes every 64-input group of a weight column as 64 int8 codes
+`rint(w * (127 / amax))`, half to even, and one fp32 scale `amax / 127`, `w` the format's fp32
+values as its decoder computes them; the tile reads those codes as the packed Q8_0 walk does,
+chains a group's two K32 products in int32 and folds once. The codes and scales live in the
+prefill arena's linear partials (`LinearConfig::int8Lossy`, `glimmerLossyBytes`: at most 134.7 MB,
+gate's 19968 x 6656), which every projection of a chunk reuses; no copy of the weights persists.
+The rounding adds 0.3-0.7% relative RMS to the weights, so the outputs are no longer the format's
+own: such runs take a persistent cache namespace (`activations q4k-int8 lossy`,
+`ops::int8PrefillValues`) and Neural Engine calibration (`lossy-int8`) of their own.
+`SPLASH_GLIMMER_INT8_LOSSY=0` turns it off and keeps these formats, and any mix with them, on the
+stock plans: the exact walks alone, with their namespace. A chunk takes it from
+`ProjectionCalibration::glimmerLossyFromRowTiles` (14) 32-row tiles, 417 rows: the pass costs each
+weight what the tile saves it over about that many row tiles on any GPU of the family, as both
+scale with the cores. On the 64-core M5 Ultra (`gguf-projection-benchmark`, Glimmer's five
+shapes, Q6_K, NVFP4 and IQ2_S) it took 14-27% less than the bf16 tile at 2,048 rows and 6-23% less
+at 448, but for Q6_K's up 1% more at 432 rows; below 14 row tiles gate and up took up to 46% more.
+At the model, cold TTFT fell 8-9% on UD-Q6_K_XL and 14-16% on NVFP4 at 8K to 128K tokens against
+the exact walks, and 1-2% on UD-Q3_K_XL and UD-Q2_K_XL; mean KL against bf16 activations rose by
+1e-4 to 6e-4 and top-1 agreement stayed at 97-99%. af6g64 keeps the stock plans. Decode and bf16
+activations keep the stock plans too, and no other model opts in.
+
 A MoE target's experts run on the same tile in such a chunk where every block's experts are
 resident, its routing is one the passes compile (one or two shared slices and SiLU's activation:
 not Inkling-2-Mini's softcapped one without a shared expert) and each projection's routed and

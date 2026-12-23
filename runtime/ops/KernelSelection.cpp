@@ -371,6 +371,10 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
   uint32_t quantized = 0;
   for (const Projection *p : projections) {
     if (!p) continue;
+    // Glimmer's Q4_K takes the uniform one's bound on the int8 tile, as its reserved shape plans it.
+    unit.q4kPrefill |= p->q4kPrefill() || p->q4kCandidate();
+    unit.prefillInt8Sixteens |= p->glimmerKQuantSixteens();
+    unit.prefillInt8Lossy |= p->glimmerLossySegments();
     bits += p->shape().weightBits16, ++count;
     for (const QuantizedSegment &s : p->blocks().segments) {
       if (s.isFloat()) continue;
@@ -378,7 +382,8 @@ UnitFormats unitFormats(std::span<const Projection *const> projections) noexcept
       classes.add(s.formatId);
       unit.lightDecode &= lightDecode(s.formatId);
       decodeInt8 &= static_cast<bool>(p->rotation) && quant_decode_int8_format(s.formatId);
-      prefillInt8 &= quant_prefill_int8_format(s.formatId);
+      prefillInt8 &= quant_prefill_int8_format(s.formatId) || p->q4kPrefill() || p->glimmerKQuant(s.kernelFormat()) ||
+                     p->glimmerLossy(s.kernelFormat());
       ++quantized;
     }
   }
@@ -404,13 +409,43 @@ UnitFormats unitFormats(const ProjectionShape &shape) noexcept {
           .registerTakes = shape.registerFormats,
           .weightBits16 = shape.weightBits16,
           .decodeInt8Takes = shape.rotated && shape.decodeInt8Formats,
-          .prefillInt8Takes = shape.prefillInt8Formats};
+          .prefillInt8Takes = shape.prefillInt8Formats,
+          .q4kPrefill = shape.q4kCandidate,
+          .prefillInt8Sixteens = shape.prefillInt8Sixteens,
+          .prefillInt8Lossy = shape.prefillInt8Lossy};
 }
 
 SplitChoice splitsFor(const SplitLaw &law, uint32_t n, uint32_t k, uint32_t rows, uint32_t bits16, uint32_t cores,
                       Passes passes) noexcept {
   if (const TierLaw *tiers = std::get_if<TierLaw>(&law)) return {tierSplits(n, k, cores, *tiers), false};
   return waveSplits(std::get<WaveLaw>(law), n, k, rows, bits16 ? bits16 : kMostWeightBits16, cores, passes);
+}
+
+// Whether Muse Glimmer's uniform Q4_K chunk of `w` runs the int8 prefill tile:
+// on a grid of q4kInt8FromTiles 32 x 32 tiles a core at least, one a 32 output
+// columns and 32 rows (GGUF_PREFILL_INT8_ROWS), whatever their stacks, and over
+// q4kInt8TailInputs inputs or more not from q4kInt8TailFromTiles to below
+// q4kInt8TailToTiles a core, counted in half tiles of 16 rows
+// (GGUF_FRAGMENT_ROWS): a row tile of 16 rows or fewer takes about half the
+// time of a full one, as its rows past the chunk's read the last row again.
+bool q4kInt8Fills(const KernelCalibration &calibration, LinearWorkload w) noexcept {
+  const ProjectionCalibration &law = calibration.projection;
+  const uint64_t columns = w.matrix.outputSize / 32, cores = calibration.cores,
+                 tiles = columns * ((w.rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS),
+                 halves = columns * ((w.rows + GGUF_FRAGMENT_ROWS - 1) / GGUF_FRAGMENT_ROWS);
+  const bool tail = law.q4kInt8TailInputs && w.matrix.inputSize >= law.q4kInt8TailInputs &&
+                    halves >= 2 * uint64_t{law.q4kInt8TailFromTiles} * cores &&
+                    halves < 2 * uint64_t{law.q4kInt8TailToTiles} * cores;
+  return tiles >= uint64_t{law.q4kInt8FromTiles} * cores && !tail;
+}
+
+// Whether a chunk of `w` of Muse Glimmer's lossy formats (UnitFormats::prefillInt8Lossy) runs the int8 prefill tile:
+// in glimmerLossyFromRowTiles of its 32-row tiles at least. Its decode pass reads and writes each weight once a chunk,
+// at the memory's rate, and the tile saves time a weight a row tile at the int8 rate; both scale with the cores, so
+// the pass is won back after one count of row tiles on any GPU of a family, however many tiles a core the grid holds.
+bool glimmerLossyFills(const KernelCalibration &calibration, LinearWorkload w) noexcept {
+  const uint32_t rowTiles = (w.rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS;
+  return rowTiles >= calibration.projection.glimmerLossyFromRowTiles;
 }
 
 // The configuration in bf16 activations (bf16Projection), then with int8
@@ -428,8 +463,11 @@ LinearConfig selectProjection(const KernelCalibration &calibration, Int8Activati
   const LinearConfig config = bf16Projection(calibration, step, w, unit, pairTensors);
   if (int8Activations == Int8Activations::Off) return config;
   const bool decodeTiles = w.rows <= decodeTileRows(calibration.projection, step);
-  if (!decodeTiles && int8PrefillPaths(calibration, int8Activations, step) && unit.prefillInt8Takes)
-    return {.tile = LinearTile::GgufPrefillInt8};
+  if (!decodeTiles && int8PrefillPaths(calibration, int8Activations, step) && unit.prefillInt8Takes &&
+      (!unit.q4kPrefill || q4kInt8Fills(calibration, w)) &&
+      (!unit.prefillInt8Lossy || glimmerLossyFills(calibration, w)))
+    return {.tile = LinearTile::GgufPrefillInt8, .int8Sixteens = unit.prefillInt8Sixteens,
+            .int8Lossy = unit.prefillInt8Lossy};
   if (!unit.decodeInt8Takes) return config;
   LinearConfig int8 = decodeTiles ? config : stagedProjection(calibration, step, w, unit, pairTensors);
   int8.decodeInt8 = decodeInt8(calibration.projection, step, w, int8);

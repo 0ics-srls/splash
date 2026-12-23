@@ -6,6 +6,7 @@
 #include "metal/abi/Gguf.h"
 #include "metal/kernels/common/gguf_tile.h"
 #include "metal/kernels/common/matmul_lanes.h"
+#include "metal/kernels/common/quant_formats.h"
 
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
@@ -44,6 +45,23 @@ struct Int8DeviceRows {
   float2 scale(uint m, uint g) const { return scales[ulong(g) * storage_rows + min(m, last)]; }
 };
 
+// An affine lane consumes 16 consecutive code bytes a row in its four K16
+// steps: Muse Glimmer 1.5's af4g64 walk loads them as one vector a group
+// instead of four scalar loads, from the stock activation table.
+struct Int8VectorRows {
+  Int8DeviceRows source;
+  uint4 words[4];
+  void load(uint row, uint at) {
+#pragma unroll
+    for (uint r = 0; r < 4; ++r) {
+      const ulong i = ulong(min(row + 8 * r, source.last)) * source.input_size + at;
+      words[r] = *((device const uint4 *)(source.codes + i));
+    }
+  }
+  char4 quad(uint m, uint at) const { return as_type<char4>(words[(m / 8) % 4][(at / 4) % 4]); }
+  float2 scale(uint m, uint g) const { return source.scale(m, g); }
+};
+
 // A simdgroup's sums over the 64-input groups g_begin, g_begin + stride, ... below g_end of its 32 weight columns from
 // column0 (in format F, GGUF_FMT_*, one of QUANT_PREFILL_INT8_FORMATS, from planes of plane_input_size inputs a row)
 // by Fragments fragments of 16 rows from row0, into `sums` in the destination's layout: with (x, y) =
@@ -57,17 +75,26 @@ struct Int8DeviceRows {
 // most row counts and 10% more at 384 (32-core M5 Max), but failed gguf-projection's int8 section on the M6 under Metal
 // shader validation, which loses stores to a thread's own arrays on macOS 27.0, in 6 of 6 runs, against none of 6 at
 // the fold. To be measured again once a macOS release no longer loses them.
-template <uint F, bool Early, ushort Fragments, class Rows>
+//
+// Muse Glimmer 1.5's uniform Q4_K takes a `stage`, GGUF_PREFILL_INT8_STAGE_WORDS of threadgroup memory of the
+// simdgroup's own, for its superblocks' s and m; every other format none (Int8Unstaged).
+struct Int8Unstaged {};
+// Muse Glimmer 1.5's uniform Q4_K, of 16-byte headers or compacted (GGUF_FMT_Q4K_UNIFORM).
+inline constexpr bool prefill_int8_uniform_q4k(uint format) {
+  return format == GGUF_FMT_Q4K || format == GGUF_FMT_Q4K_UNIFORM;
+}
+template <uint F, bool Early, ushort Fragments, class Rows, class Stage = Int8Unstaged>
 __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w0, device const uchar *w1,
                                                            device const uchar *meta, uint plane_input_size,
                                                            uint column0, Rows rows, uint row0, uint g_begin,
                                                            uint g_end, uint stride, ushort lane,
-                                                           thread float (&sums)[Fragments][kInt8Elements]) {
+                                                           thread float (&sums)[Fragments][kInt8Elements],
+                                                           Stage stage = {}) {
   using namespace mpp::tensor_ops;
   static_assert(Fragments <= 2, "a fragment's int32 sums are acc0 or acc1");
   // The codes' width; an affine format's group of 64 holds one s and z, Q8_0's 32-groups a d each.
   constexpr bool kAffine = quant_affine_format(F);
-  constexpr int BITS = kAffine ? int(quant_affine_bits(F)) : 8;
+  constexpr int BITS = prefill_int8_uniform_q4k(F) ? 4 : kAffine ? int(quant_affine_bits(F)) : 8;
   constexpr uint T = QUANT_TILE_ROWS;
   const uint plane_groups32 = plane_input_size / 32, plane_units = plane_input_size / GGUF_PREFILL_INT8_GROUP;
   // The lane's place, which its folds read the scales of: taking the destination's from get_multidimensional_index
@@ -151,7 +178,104 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
     }
   };
 
-  if constexpr (BITS == 8) {
+  if constexpr (F == GGUF_FMT_Q4K_UNIFORM) {
+    // Compacted uniform Q4_K (GGUF_FMT_Q4K_UNIFORM, FmtQ4KUniform): meta holds each column's fp32 pair (s, -m) of a
+    // 256-input block, so the lane reads its runs' straight from memory, with no stage and no barrier, on vector rows.
+    // It loads them in the group's last step, once wv's codes are in ct_b, beside that step's matmuls: 8.7% less time
+    // on q4ku than the staged walk (20-core M5 Pro), 6.4% at 2048 rows and 6.9% at 512 (64-core M5 Ultra); loaded a
+    // step earlier, or before the steps, they spilled registers. The same products in the same order, so the same bits.
+    device const float2 *mq =
+        (device const float2 *)meta + ulong(n_run / T) * (plane_input_size / 256) * T + n_run % T;
+    for (uint g = g_begin; g < g_end; g += stride) {
+      const ulong g32 = ulong(2 * g) * T;
+      uint2 wv[4];
+#pragma unroll
+      for (int q = 0; q < 4; ++q) wv[q] = *((device const uint2 *)(wl0 + (g32 + 8 * q) * 16));
+      if constexpr (is_same<Rows, Int8VectorRows>::value) rows.load(m_base, g * 64 + cx * 16);
+      Coefficients c;
+      coefficients(g, c);
+      device const float2 *mb = mq + ulong(g >> 2) * T;
+      float4 p01, p23, q01, q23;
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          const char4 quad = as_type<char4>((wv[q][t >> 1] >> (4 * (t & 1))) & 0x0f0f0f0fu);
+          ct_b[q * 4] = quad.x; ct_b[q * 4 + 1] = quad.y; ct_b[q * 4 + 2] = quad.z; ct_b[q * 4 + 3] = quad.w;
+        }
+        if (t == 3) {
+          p01 = *((device const float4 *)(mb));
+          p23 = *((device const float4 *)(mb + 2));
+          q01 = *((device const float4 *)(mb + 16));
+          q23 = *((device const float4 *)(mb + 18));
+        }
+#pragma unroll
+        for (int f = 0; f < Fragments; ++f) step(f, g * GGUF_PREFILL_INT8_GROUP + cx * 16 + t * 4, t == 0);
+      }
+#pragma unroll
+      for (int e = 0; e < kInt8Elements; ++e) {
+        const int r = (e & 7) >> 2;
+        const float4 pair4 = (e >> 3) ? ((e & 2) ? q23 : q01) : ((e & 2) ? p23 : p01);
+        const float s = (e & 1) ? pair4.z : pair4.x, z = (e & 1) ? pair4.w : pair4.y;
+#pragma unroll
+        for (int f = 0; f < Fragments; ++f)
+          sums[f][e] = fma(c.sa[f][r].x * s, float(f ? acc1[e] : acc0[e]), fma(z, c.sa[f][r].y, sums[f][e]));
+      }
+    }
+  } else if constexpr (prefill_int8_uniform_q4k(F)) {
+    // Dense, unsplit only. The loader verified that every superblock's
+    // 16-byte header repeats one pair eight times (the pairs it compacted
+    // take the walk above). Each lane reads one column and shares its exact
+    // fp32 coefficients across the four af4g64 products of the block.
+    using Q4K = QuantQ4K<uint4>;
+    device const typename Q4K::Meta *headers = (device const typename Q4K::Meta *)meta +
+        ulong(column0 / T) * (plane_input_size / 256) * T + column0 % T + lane;
+    // The block's pairs of the simdgroup's 32 columns lie in its stage, s at words 0-31 and m at 32-63, which each fold
+    // reads its runs' from, rather than 16 shuffled values held over the block's matmuls: Muse Glimmer 1.5's
+    // projections took 9-22% less time so at 2048 rows and 16-23% at 512 (64-core M5 Ultra). Staged on every GPU: a
+    // walk that held them gave other fp32 bits, and a row's results must not depend on the device.
+    static_assert(!is_same<Stage, Int8Unstaged>::value, "Q4_K's walk stages its coefficients");
+    for (uint block = 0; block < g_end / 4; ++block) {
+      const QuantCoef pair = Q4K::coef(headers[ulong(block) * T], 0);
+      float4 s0, s1, z0, z1;
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      stage[lane] = as_type<uint>(pair.s.x);
+      stage[32 + lane] = as_type<uint>(pair.m.x);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(disable)
+      for (uint g = 4 * block; g < 4 * block + 4; ++g) {
+        uint2 wv[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q)
+          wv[q] = *((device const uint2 *)(wl0 + (ulong(2 * g) * T + 8 * q) * 16));
+        Coefficients c;
+        coefficients(g, c);
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {
+            const char4 quad = as_type<char4>((wv[q][t >> 1] >> (4 * (t & 1))) & 0x0f0f0f0fu);
+            ct_b[q * 4] = quad.x; ct_b[q * 4 + 1] = quad.y; ct_b[q * 4 + 2] = quad.z; ct_b[q * 4 + 3] = quad.w;
+          }
+#pragma unroll
+          for (int f = 0; f < Fragments; ++f) step(f, g * GGUF_PREFILL_INT8_GROUP + cx * 16 + t * 4, t == 0);
+        }
+        threadgroup const float4 *staged = (threadgroup const float4 *)stage;
+        s0 = staged[coord.x / 4];
+        s1 = staged[coord.x / 4 + 4];
+        z0 = staged[8 + coord.x / 4];
+        z1 = staged[12 + coord.x / 4];
+#pragma unroll
+        for (int e = 0; e < kInt8Elements; ++e) {
+          const int r = (e & 7) >> 2;
+          const float s = (e >> 3) ? s1[e & 3] : s0[e & 3], z = (e >> 3) ? z1[e & 3] : z0[e & 3];
+#pragma unroll
+          for (int f = 0; f < Fragments; ++f)
+            sums[f][e] = fma(c.sa[f][r].x * s, float(f ? acc1[e] : acc0[e]), fma(z, c.sa[f][r].y, sums[f][e]));
+        }
+      }
+    }
+  } else if constexpr (BITS == 8) {
     static_assert(!Early, "an 8-bit format's coefficients load at its fold, and Q8_0's scales before its steps");
     // Q8_0's planes, which af8g64 keeps its codes in: records of 32 codes, chunk c at bytes 8c .. 8c + 7 (slots
     // 8c .. 8c + 7). Steps 2h and 2h + 1 of a 64-input group take its 32-group h alone, lane column x its chunk x,
@@ -219,6 +343,7 @@ __attribute__((always_inline)) inline void int8_group_sums(device const uchar *w
         }
       }
       Coefficients c;
+      if constexpr (is_same<Rows, Int8VectorRows>::value) rows.load(m_base, g * 64 + cx * 16);
       if constexpr (Early) coefficients(g, c);
 #pragma unroll
       for (int t = 0; t < 4; ++t) {
@@ -252,19 +377,24 @@ inline constexpr bool prefill_int8_early(uint format) {
 
 // A simdgroup's tile of GGUF_PREFILL_INT8_ROWS rows (two 16-row fragments) by kInt8FragN columns at (column tile, row
 // tile) `tile`, of weights in format F (GGUF_FMT_*, one of QUANT_PREFILL_INT8_FORMATS), into rows of the destination's
-// type.
-template <uint F, bool Early, GgufEpilogue Ep, class Out>
+// type, with Q4_K's stage (int8_group_sums).
+template <uint F, bool Early, GgufEpilogue Ep, bool Vector = false, class Out, class Stage = Int8Unstaged>
 inline void prefill_int8_tile(device const char *codes, device const float2 *scales, device const uchar *w0,
                               device const uchar *w1, device const uchar *meta, device Out *output,
-                              device const bfloat *aux, PrefillInt8Shape p, uint2 tile, ushort lane) {
+                              device const bfloat *aux, PrefillInt8Shape p, uint2 tile, ushort lane,
+                              Stage stage = {}) {
   constexpr int BM = kInt8RowFrags * GGUF_FRAGMENT_ROWS;
   static_assert(GGUF_TILE_COLUMNS == kInt8FragN * GGUF_PREFILL_INT8_SIMDGROUPS, "the simdgroups cover a column tile");
   static_assert(BM == GGUF_PREFILL_INT8_ROWS, "a simdgroup holds the tile's rows");
   const uint row_base = tile.y * BM, col_base = tile.x * kInt8FragN;
   float cf[kInt8RowFrags][kInt8Elements];
-  int8_group_sums<F, Early>(w0, w1, meta, p.plane_input_size, col_base,
-                            Int8DeviceRows{codes, scales, p.input_size, p.storage_rows, p.rows - 1}, row_base, 0,
-                            p.input_size / GGUF_PREFILL_INT8_GROUP, 1, lane, cf);
+  const Int8DeviceRows input{codes, scales, p.input_size, p.storage_rows, p.rows - 1};
+  if constexpr (Vector)
+    int8_group_sums<F, Early>(w0, w1, meta, p.plane_input_size, col_base, Int8VectorRows{input, {}}, row_base, 0,
+                              p.input_size / GGUF_PREFILL_INT8_GROUP, 1, lane, cf, stage);
+  else
+    int8_group_sums<F, Early>(w0, w1, meta, p.plane_input_size, col_base, input, row_base, 0,
+                              p.input_size / GGUF_PREFILL_INT8_GROUP, 1, lane, cf, stage);
   const ushort2 coord = MatmulLaneQuads::at(lane);
   const uint m_base = row_base + coord.y, n_run = col_base + coord.x;
 #pragma unroll

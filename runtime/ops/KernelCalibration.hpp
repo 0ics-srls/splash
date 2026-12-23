@@ -218,6 +218,21 @@ struct ProjectionCalibration final {
   uint32_t int8PairQ80Inputs = kNever;
   // Minimum column tiles per core for one 48-row group on unsplit plain Q4_K decode.
   uint32_t q4kWideFromTiles = kNever;
+  // Muse Glimmer 1.5's opt-in uniform Q4_K projections (UnitFormats::q4kPrefill)
+  // run the int8 prefill tile only on a grid of at least this many of its
+  // 32 x 32 tiles a core, else the plan of bf16 activations.
+  uint32_t q4kInt8FromTiles = kNever;
+  // Nor, over at least q4kInt8TailInputs inputs, on a grid that spills a tail
+  // past the threadgroups the cores hold at once: from q4kInt8TailFromTiles to
+  // below q4kInt8TailToTiles of those tiles a core, counted in the 16-row
+  // fragments the tile computes (GGUF_FRAGMENT_ROWS); none for 0.
+  uint32_t q4kInt8TailInputs = 0;
+  uint32_t q4kInt8TailFromTiles = 0;
+  uint32_t q4kInt8TailToTiles = 0;
+  // Muse Glimmer 1.5's lossy formats (UnitFormats::prefillInt8Lossy) run the int8 prefill tile, after a decode pass
+  // over the whole matrix, only on chunks of at least this many of its 32-row tiles, else the plan of bf16
+  // activations: the pass costs a weight what the tile saves a weight over that many row tiles.
+  uint32_t glimmerLossyFromRowTiles = kNever;
 };
 
 struct FloatTileCalibration final {
@@ -661,6 +676,37 @@ inline constexpr uint32_t kApple10Int8PairStackWeights = 1 << 20;
 // of 17408 inputs.
 inline constexpr SharedStageLaw kApple10SharedStage{
     .ownGroups = 4, .cachedRowBytes = kNever, .fromThreadgroups = 4};
+// Muse Glimmer 1.5's uniform Q4_K projections on the int8 prefill tile against
+// the plan of bf16 activations, on the 64-core M5 Ultra (65 to 1024 rows, medians
+// of three runs of 25 rounds, every 16 rows to 321): from 16 of its 32 x 32
+// tiles a core, 97 rows of the packed QKV (8704 x 6656) and 129 of the attention
+// output and down (6656 x 4096, 6656 x 19968 and its 17408 inputs beside the
+// Neural Engine), the tile took 2-28% less time, but for down's 209 to 288 rows
+// (2-7% more) and QKV's 161 to 176 (within 1%); below it 8-43% more. Gate and up
+// (19968 and 17408 x 6656) hold 25 tiles a core from 65 rows: 6% less to 4% more
+// there, up to 26% less past.
+inline constexpr uint32_t kApple10Q4kInt8FromTiles = 16;
+// A core holds about 20 of those tiles at once (10 threadgroups of two): from
+// 22 to 30 a core the grid runs a short second wave of threadgroups, each as
+// long as the whole first one. Over the deep K of down (19968 and 17408
+// inputs) such a tail took 2-6% more time than the plan of bf16 activations, at
+// 209 to 288 rows on the 64-core M5 Ultra (three runs of 25 rounds, every 2 to
+// 4 rows: 22.75 to 29.25 a core in 16-row halves), against 1-6% less at
+// 193-208 (21.1) and 289-304 (30.9), where the plan's own time steps up; the
+// shorter threadgroups of 4096 and 6656 inputs (the attention output, QKV and
+// gate/up) hide it and took 3-21% less there. No walk of 1 to 9 row tiles, nor a
+// stack of 2 to 9, took less time than that plan across the band.
+inline constexpr uint32_t kApple10Q4kInt8TailInputs = 16384;
+inline constexpr uint32_t kApple10Q4kInt8TailFromTiles = 22;
+inline constexpr uint32_t kApple10Q4kInt8TailToTiles = 30;
+// Muse Glimmer 1.5's lossy formats on the int8 prefill tile, decode pass and quantization included, against the plan
+// of bf16 activations on the 64-core M5 Ultra (Q6_K, NVFP4 and IQ2_S; the packed QKV, attention output, gate, up with
+// its gate and down; 65 to 2,048 rows, 20 rounds): from 14 row tiles (417 rows) every one took less time but Q6_K's up
+// at 432 rows (1% more), 6-23% less at 448; below, gate and up took up to 46% more at 65-384 rows, the narrower QKV,
+// attention output and down up to 70% more below 256 rows. The pass costs each weight the same on every GPU of the
+// family, and the tile saves each weight the same a row tile, so the count of row tiles, not their tiles a core,
+// decides: no tiles-a-core bound held across the shapes (gate and up took more at 117 a core, QKV less from 30).
+inline constexpr uint32_t kApple10GlimmerLossyFromRowTiles = 14;
 inline constexpr ProjectionCalibration kApple10Projection{
     .operationsPerSecond = 1'640'000'000'000,
     .columnSplits = kColumnLaw,
@@ -691,6 +737,11 @@ inline constexpr ProjectionCalibration kApple10Projection{
     // On the 20-core M5 Pro, sharing the weights across three fragments wins on wide grids
     // (4096-8704 columns), but costs a quarter more at 512 columns.
     .q4kWideFromTiles = 6,
+    .q4kInt8FromTiles = kApple10Q4kInt8FromTiles,
+    .q4kInt8TailInputs = kApple10Q4kInt8TailInputs,
+    .q4kInt8TailFromTiles = kApple10Q4kInt8TailFromTiles,
+    .q4kInt8TailToTiles = kApple10Q4kInt8TailToTiles,
+    .glimmerLossyFromRowTiles = kApple10GlimmerLossyFromRowTiles,
 };
 
 // The 32-core M5 Max's row, which the 40-core one, unmeasured, takes too.

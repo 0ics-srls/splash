@@ -12,6 +12,7 @@
 #include <initializer_list>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -121,8 +122,32 @@ struct ProjectionShape final {
   // whose input rotation covers blocks of rotationBlock inputs.
   bool trellis = false;
   uint32_t rotationBlock = 0;
+  // The load-time plan reserves int8 rows before the Q4_K headers are available.
+  bool q4kCandidate = false;
+  // Muse Glimmer's Q2_K: the int8 prefill tile also takes 16-input code sums (LinearConfig::int8Sixteens).
+  bool prefillInt8Sixteens = false;
+  // Its segments take Muse Glimmer's K-quant walk (GlimmerKQuant), whose formats the stock plans run on bf16.
+  bool glimmerKQuant = false;
+  // Its segments take Muse Glimmer's lossy decode pass (GlimmerLossy), whose int8 prefill plans take its scratch
+  // (LinearConfig::int8Lossy).
+  bool prefillInt8Lossy = false;
+  // Its int8 prefill computes other values than the stock plans: on the uniform Q4_K tile or the K-quant walk. The
+  // persistent caches' namespace names it (int8PrefillValues).
+  [[nodiscard]] bool int8Walk() const noexcept { return q4kCandidate || glimmerKQuant; }
   auto operator<=>(const ProjectionShape &) const = default;
 };
+
+// What the int8 prefill of a model's projections `shapes` computes where it runs (`int8Prefill`: int8 activations on a
+// device that takes the int8 prefill tile), as the persistent caches' namespace names it
+// (engine::RuntimeCacheIdentity::int8Prefill): the stock plans' values (none); Glimmer's exact int8 walks'
+// (ProjectionShape::int8Walk) or INT8 attention weights' (`int8Attention`), "q4k-int8"; or, where a projection rounds
+// its weights to 8 bits (ProjectionShape::prefillInt8Lossy), "q4k-int8 lossy", values neither of the others computes.
+[[nodiscard]] inline std::string_view int8PrefillValues(bool int8Prefill, std::span<const ProjectionShape> shapes,
+                                                        bool int8Attention) noexcept {
+  if (!int8Prefill) return {};
+  if (std::ranges::any_of(shapes, &ProjectionShape::prefillInt8Lossy)) return "q4k-int8 lossy";
+  return int8Attention || std::ranges::any_of(shapes, &ProjectionShape::int8Walk) ? "q4k-int8" : "";
+}
 
 // Prism ML's input rotation (metal/abi/Gguf.h, GGUF_ROTATION_BLOCK): a block
 // projection whose weights were stored for rotated inputs multiplies H (D x)
@@ -243,6 +268,40 @@ struct ProjectionLora final {
   [[nodiscard]] uint32_t values() const noexcept { return slots * rank; }
 };
 
+// Each Q4_K header has eight 6-bit scales and minima. A projection with one pair
+// repeated in every block can use four affine groups of 64 per block, exactly.
+[[nodiscard]] bool uniformQ4KHeaders(std::span<const uint8_t> headers) noexcept;
+
+// Muse Glimmer 1.5's own int8 prefill walks (Projection::enableGlimmerFormats): Q8_0 on packed codes, af4g64
+// on vector loads, beside af5g64 in a mixed QKV in one pass, and Q4_K, IQ3_S and IQ3_XXS decoded to int8 codes in
+// registers (kernels/common/glimmer_int8.h), and Q3_K, Q4_0, Q4_1, Q5_0 and IQ2_XXS likewise.
+// GlimmerLossy: the formats of glimmerLossyFormat on the int8 tile through a decode pass a chunk that rounds their
+// weights to 8 bits a 64-input group (kernels/common/glimmer_lossy.h), alone or beside Q8_0 and the K-quant walk's
+// formats in a mixed projection; the loader takes it unless SPLASH_GLIMMER_INT8_LOSSY=0.
+enum GlimmerFormat : uint32_t { GlimmerQ80 = 1, GlimmerAffine = 2, GlimmerKQuant = 4, GlimmerLossy = 8 };
+// The order of the int8 codes in a projection's scratch (ops::LinearInput::Int8): the stock tiles', the packed
+// tiles of Glimmer's Q8_0 and K-quant walks (gguf_prefill_int8_quantize_packed), the nibble-order tiles
+// with their 32-input code sums of its Q4_K walk (gguf_prefill_int8_quantize_nibble), or the packed tiles with
+// their 16-input code sums of its Q2_K walk (gguf_prefill_int8_quantize_sixteens, LinearConfig::int8Sixteens).
+enum class Int8Order : uint8_t { Stock, Packed, Nibble, Sixteens };
+// Whether Glimmer's register-decoding walk takes `formatId` (GlimmerKQuant), and the order of the codes it reads:
+// the 4-bit linear formats their planes' nibble order.
+[[nodiscard]] constexpr bool glimmerKQuantFormat(uint32_t formatId) noexcept {
+  return formatId == GGUF_FMT_Q4K || formatId == GGUF_FMT_IQ3S || formatId == GGUF_FMT_IQ3XXS ||
+         formatId == GGUF_FMT_Q40 || formatId == GGUF_FMT_Q41 || formatId == GGUF_FMT_Q50 ||
+         formatId == GGUF_FMT_IQ2XXS || formatId == GGUF_FMT_Q3K || formatId == GGUF_FMT_Q2K;
+}
+// Whether the lossy decode pass takes `formatId` (GlimmerLossy): Glimmer's formats with no exact int8 walk that gains.
+[[nodiscard]] constexpr bool glimmerLossyFormat(uint32_t formatId) noexcept {
+  return formatId == GGUF_FMT_Q6K || formatId == GGUF_FMT_NVFP4 || formatId == GGUF_FMT_IQ2XS ||
+         formatId == GGUF_FMT_IQ2S || formatId == GGUF_FMT_IQ1M || formatId == GGUF_FMT_Q5K ||
+         formatId == GGUF_FMT_Q51 || formatId == GGUF_FMT_IQ4NL || formatId == GGUF_FMT_IQ4XS ||
+         formatId == GGUF_FMT_MXFP4 || formatId == GGUF_FMT_IQ1S;
+}
+[[nodiscard]] constexpr bool glimmerNibbleFormat(uint32_t formatId) noexcept {
+  return formatId == GGUF_FMT_Q4K || formatId == GGUF_FMT_Q40 || formatId == GGUF_FMT_Q41 || formatId == GGUF_FMT_Q50;
+}
+
 // A projection of outputSize x inputSize. Its segments tile its leading
 // output columns in order: each takes every input and starts where the
 // previous one ends; the columns past the last are padding. A view of some of
@@ -281,6 +340,51 @@ public:
   [[nodiscard]] bool isTrellis() const noexcept {
     return !weights_.segments.empty() && weights_.segments.front().isTrellis();
   }
+  // Only the Glimmer loader opts in. Planning reserves the codes and scales
+  // by format. Execution additionally requires verification of every header.
+  void enableQ4KPrefill() noexcept;
+  // Only the Glimmer loader opts in: a projection of Q8_0 alone, of af4g64 and af5g64 alone, or of the K-quant
+  // walk's formats alone (GlimmerFormat, glimmerKQuantFormat); with `lossy`, also glimmerLossyFormat's formats over
+  // whole 256-input superblocks, alone or beside Q8_0 and the K-quant walk's.
+  void enableGlimmerFormats(bool lossy = false) noexcept;
+  [[nodiscard]] uint32_t glimmerFormats() const noexcept { return rotation ? 0 : glimmerFormats_; }
+  [[nodiscard]] bool packedInt8() const noexcept { return glimmerFormats() & GlimmerQ80; }
+  // Whether the int8 prefill tile runs this projection's segments of `kernelFormat` (QuantizedSegment::kernelFormat)
+  // on Glimmer's register-decoding walk: its Q4_K only where not uniform (q4kPrefill keeps the affine schedule), and
+  // never compacted Q4_K (GGUF_FMT_Q4K_UNIFORM), whose blocks hold no headers.
+  [[nodiscard]] bool glimmerKQuant(uint32_t kernelFormat) const noexcept {
+    return (glimmerFormats() & GlimmerKQuant) && glimmerKQuantFormat(kernelFormat) &&
+           !(kernelFormat == GGUF_FMT_Q4K && q4kPrefill());
+  }
+  // Whether the int8 prefill tile runs this projection's segments of `kernelFormat` through Glimmer's lossy decode
+  // pass (GlimmerLossy), and whether any segment does.
+  [[nodiscard]] bool glimmerLossy(uint32_t kernelFormat) const noexcept {
+    return (glimmerFormats() & GlimmerLossy) && glimmerLossyFormat(kernelFormat);
+  }
+  [[nodiscard]] bool glimmerLossySegments() const noexcept {
+    return std::ranges::any_of(weights_.segments,
+                               [this](const QuantizedSegment &s) { return glimmerLossy(s.kernelFormat()); });
+  }
+  // The order of the codes the int8 prefill tile's dispatch of `kernelFormat` segments reads, and that of its last
+  // dispatch, which a next plan over the same rows finds in the scratch.
+  [[nodiscard]] Int8Order int8Order(uint32_t formatId) const noexcept {
+    if (glimmerLossy(formatId)) return Int8Order::Packed;
+    if (glimmerKQuant(formatId))
+      return glimmerNibbleFormat(formatId)  ? Int8Order::Nibble
+             : formatId == GGUF_FMT_Q2K     ? Int8Order::Sixteens
+                                            : Int8Order::Packed;
+    return formatId == GGUF_FMT_Q80 && packedInt8() ? Int8Order::Packed : Int8Order::Stock;
+  }
+  [[nodiscard]] Int8Order int8Order() const noexcept;
+  // Whether a segment takes Glimmer's Q2_K walk, whose plans take 16-input code sums (LinearConfig::int8Sixteens).
+  [[nodiscard]] bool glimmerKQuantSixteens() const noexcept {
+    return std::ranges::any_of(weights_.segments, [this](const QuantizedSegment &s) {
+      return int8Order(s.kernelFormat()) == Int8Order::Sixteens;
+    });
+  }
+  [[nodiscard]] bool q4kPrefill() const noexcept { return uniformQ4K_ && !rotation; }
+  [[nodiscard]] bool q4kCandidate() const noexcept { return q4kCandidate_; }
+
   [[nodiscard]] ProjectionShape shape() const noexcept {
     if (isTrellis()) {
       // Bits per weight in sixteenths: a code's words per 256-weight tile, times two.
@@ -313,11 +417,13 @@ public:
             classes.formatClass(),
             light,
             weights ? uint32_t(128 * bytes / weights) : 0,
-            weights && prefillInt8Formats,
+            weights && (prefillInt8Formats || q4kCandidate_ || (glimmerFormats() & (GlimmerKQuant | GlimmerLossy))),
             weights && decodeInt8Formats,
             planOutputs_,
             lora.values(),
-            destination == FloatOutput::Float32};
+            destination == FloatOutput::Float32,
+            false, 0, q4kCandidate_, glimmerKQuantSixteens(), (glimmerFormats() & GlimmerKQuant) != 0,
+            glimmerLossySegments()};
   }
 
   // Two or three projections of one input, each one unrotated tensor of one
@@ -395,6 +501,8 @@ public:
 
 private:
   BlockWeights weights_;
+  uint32_t glimmerFormats_ = 0;
+  bool q4kCandidate_ = false, uniformQ4K_ = false;
   uint32_t planeInputs_ = 0;
   uint32_t planOutputs_ = 0;
 };

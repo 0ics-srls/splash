@@ -218,6 +218,289 @@ void int8ActivationsSetting() {
   }
 }
 
+// Muse Glimmer 1.5's walks (Projection::enableGlimmerFormats): Q8_0 alone, affine groups of 64 alone and the K-quant
+// walk's formats alone take them,
+// reserved and live plans pick the same scratch sizes without reading weight bytes, compact reads and leading inputs
+// keep them, and bf16 activations, decode and every other format or mix keep the stock plans.
+void glimmerFormatPlans() {
+  const auto weights = [](uint32_t k, std::initializer_list<std::pair<uint32_t, uint32_t>> parts) {
+    BlockWeights blocks;
+    uint32_t n = 0;
+    for (auto [f, cols] : parts) {
+      auto segment = QuantizedSegment::planes(f, cols, k, {}, {}, {});
+      segment.columnOffset = n;
+      blocks.segments.push_back(segment);
+      n += cols;
+    }
+    return Projection(n, k, std::move(blocks));
+  };
+  const auto check = [&](Projection p, uint32_t walk, bool stockInt8) {
+    const auto stock = p;
+    p.enableGlimmerFormats();
+    require(p.glimmerFormats() == walk && p.packedInt8() == (walk == GlimmerQ80) && p.shape().prefillInt8Formats &&
+                !stock.glimmerFormats() && stock.shape().prefillInt8Formats == stockInt8,
+            "wrong Glimmer walk or stock eligibility");
+    // The K-quant walk's values are not the stock plans': its shape names it for the persistent caches' namespace.
+    require(p.shape().int8Walk() == (walk == GlimmerKQuant) && !stock.shape().int8Walk(),
+            "a Glimmer K-quant walk shared the stock plans' cache namespace");
+    for (uint32_t family : {9u, 10u, 11u}) {
+      const Linear on(device(family), Int8Activations::On, StepKind::Prefill);
+      const Linear off(device(family), Int8Activations::Off, StepKind::Prefill);
+      const Linear decode(device(family), Int8Activations::On, StepKind::Decode);
+      const auto bound = on.scratchSize(p.shape(), 2048);
+      for (uint32_t rows : {1u, 64u, 65u, 224u, 512u, 2048u}) {
+        const auto plan = on.plan(p, rows);
+        const bool runs = family >= 10 && rows > kMaximumDecodeTileRows;
+        require((plan.configuration().tile == LinearTile::GgufPrefillInt8) == runs &&
+                    on.plan(p, 1, LinearEpilogue::None, nullptr, rows).configuration() == plan.configuration() &&
+                    off.plan(p, rows).configuration() == off.plan(stock, rows).configuration() &&
+                    (!stockInt8 || plan.configuration() == on.plan(stock, rows).configuration()),
+                "wrong Glimmer plan, compact view or bf16 fallback");
+        const auto need = plan.scratchSize();
+        require(need.input <= bound.input && need.sums <= bound.sums, "Glimmer input exceeds reserved arena");
+        if (rows <= 512)
+          require(decode.plan(p, rows).configuration() == decode.plan(stock, rows).configuration(),
+                  "Glimmer walk changed decode");
+      }
+    }
+  };
+  for (uint32_t f : {GGUF_FMT_Q80, GGUF_FMT_AF4G64, GGUF_FMT_AF5G64}) {
+    for (auto [n, k] : {LinearMatrix{8704, 6656}, {6656, 4096}, {19968, 6656}, {6656, 19968}})
+      check(weights(k, {{f, n}}), f == GGUF_FMT_Q80 ? GlimmerQ80 : GlimmerAffine, true);
+    auto down = weights(19968, {{f, 6656}});
+    down.enableGlimmerFormats();
+    require(down.leadingInputs(17408).glimmerFormats() == down.glimmerFormats(), "lost leading input layout");
+  }
+  check(weights(6656, {{GGUF_FMT_AF5G64, 4096}, {GGUF_FMT_AF4G64, 4096}, {GGUF_FMT_AF5G64, 256},
+                       {GGUF_FMT_AF5G64, 256}}),
+        GlimmerAffine, true);
+  // The K-quant walk: each of its formats alone and mixed, as UD-Q2_K_XL's QKV mixes Q4_K and IQ3_XXS.
+  for (uint32_t f : {GGUF_FMT_Q4K, GGUF_FMT_IQ3S, GGUF_FMT_IQ3XXS, GGUF_FMT_Q3K, GGUF_FMT_Q2K, GGUF_FMT_Q40,
+                     GGUF_FMT_Q41, GGUF_FMT_Q50, GGUF_FMT_IQ2XXS})
+    for (auto [n, k] : {LinearMatrix{8704, 6656}, {6656, 4096}, {19968, 6656}, {6656, 19968}})
+      check(weights(k, {{f, n}}), GlimmerKQuant, false);
+  check(weights(6656, {{GGUF_FMT_Q4K, 4096}, {GGUF_FMT_IQ3XXS, 4096}, {GGUF_FMT_Q4K, 256}, {GGUF_FMT_Q4K, 256}}),
+        GlimmerKQuant, false);
+  // Q2_K's plans take 16-input code sums, a second span of scales, in the reserved arena too.
+  {
+    auto q2k = weights(6656, {{GGUF_FMT_Q2K, 19968}});
+    const auto stock = q2k.shape();
+    q2k.enableGlimmerFormats();
+    const Linear on(device(10), Int8Activations::On, StepKind::Prefill);
+    const auto plan = on.plan(q2k, 2048);
+    require(plan.configuration().int8Sixteens && q2k.shape().prefillInt8Sixteens && !stock.prefillInt8Sixteens &&
+                plan.scratchSize().sums == 2 * gguf_prefill_int8_scale_bytes(6656, 2048) &&
+                on.scratchSize(q2k.shape(), 2048).sums >= plan.scratchSize().sums,
+            "Glimmer's Q2_K plans no 16-input code sums");
+  }
+  for (auto parts : {std::initializer_list<std::pair<uint32_t, uint32_t>>{{GGUF_FMT_Q6K, 6656}},
+                     {{GGUF_FMT_Q5K, 6656}},
+                     {{GGUF_FMT_AF4G64, 8192}, {GGUF_FMT_AF5G64, 256}, {GGUF_FMT_AF6G64, 256}},
+                     {{GGUF_FMT_Q80, 4096}, {GGUF_FMT_Q6K, 4096}, {GGUF_FMT_Q80, 256}, {GGUF_FMT_Q80, 256}},
+                     {{GGUF_FMT_Q80, 4096}, {GGUF_FMT_AF4G64, 4096}},
+                     {{GGUF_FMT_Q4K, 4096}, {GGUF_FMT_Q6K, 4096}},
+                     {{GGUF_FMT_IQ3S, 4096}, {GGUF_FMT_Q80, 4096}},
+                     {{GGUF_FMT_IQ2XS, 6656}},
+                     {{GGUF_FMT_IQ4XS, 6656}}}) {
+    auto other = weights(6656, parts);
+    const bool stock = other.shape().prefillInt8Formats;
+    other.enableGlimmerFormats();
+    require(!other.glimmerFormats() && other.shape().prefillInt8Formats == stock, "a Glimmer walk on other formats");
+  }
+}
+
+// Muse Glimmer 1.5's lossy formats (GlimmerLossy): each alone and in UD-Q6_K_XL's (Q8_0 + Q6_K) and UD-Q3_K_XL's
+// (Q4_K + IQ3_XXS + Q6_K) QKV mixes run the int8 tile with the decode scratch from glimmerLossyFromRowTiles row tiles,
+// else exactly the plan of bf16 activations, on the live and the reserved plans alike; enabled without `lossy` they
+// keep the stock plans.
+void glimmerLossyPlans() {
+  const auto weights = [](uint32_t k, std::initializer_list<std::pair<uint32_t, uint32_t>> parts) {
+    BlockWeights blocks;
+    uint32_t n = 0;
+    for (auto [f, cols] : parts) {
+      auto segment = QuantizedSegment::planes(f, cols, k, {}, {}, {});
+      segment.columnOffset = n;
+      blocks.segments.push_back(segment);
+      n += cols;
+    }
+    return Projection(n, k, std::move(blocks));
+  };
+  const auto check = [&](const Projection &stock, uint32_t walk) {
+    Projection exact = stock, lossy = stock;
+    exact.enableGlimmerFormats(false);
+    lossy.enableGlimmerFormats(true);
+    require(lossy.glimmerFormats() == walk && lossy.glimmerLossySegments() && lossy.shape().prefillInt8Lossy &&
+                lossy.shape().prefillInt8Formats && !exact.glimmerFormats() && !exact.shape().prefillInt8Lossy &&
+                exact.shape() == stock.shape(),
+            "wrong Glimmer lossy walk, or the exact walks took one");
+    const std::array lossyShapes{lossy.shape()}, exactShapes{exact.shape()};
+    require(int8PrefillValues(true, lossyShapes, false) == "q4k-int8 lossy" &&
+                int8PrefillValues(true, lossyShapes, true) == "q4k-int8 lossy" &&
+                int8PrefillValues(false, lossyShapes, true).empty() &&
+                int8PrefillValues(true, exactShapes, true) == "q4k-int8" &&
+                int8PrefillValues(true, exactShapes, false) == (exact.shape().int8Walk() ? "q4k-int8" : ""),
+            "lossy int8 prefill shared the exact or the stock plans' cache namespace");
+    const uint32_t n = stock.outputSize, k = stock.inputSize;
+    for (uint32_t family : {9u, 10u, 11u})
+      for (uint32_t cores : {10u, 16u, 40u, 64u, 80u}) {
+        auto gpu = device(family);
+        gpu.gpuCoreCount = cores;
+        const Linear on(gpu, Int8Activations::On, StepKind::Prefill), off(gpu, Int8Activations::Off, StepKind::Prefill),
+            decode(gpu, Int8Activations::On, StepKind::Decode);
+        const auto bound = on.scratchSize(lossy.shape(), SPLASH_PREFILL_TOKEN_BUDGET);
+        for (uint32_t rows : {1u, 64u, 65u, 96u, 128u, 160u, 224u, 256u, 384u, 512u, 1024u, 2048u}) {
+          const auto plan = on.plan(lossy, rows);
+          const bool runs = family >= 10 && rows > kMaximumDecodeTileRows &&
+                            glimmerLossyFills(on.calibration(), {{n, k}, rows});
+          require(runs ? plan.configuration().tile == LinearTile::GgufPrefillInt8 && plan.configuration().int8Lossy
+                       : plan.configuration() == on.plan(stock, rows).configuration(),
+                  "a Glimmer lossy chunk left the int8 tile or the plan of bf16 activations at its rows");
+          require(on.plan(exact, rows).configuration() == on.plan(stock, rows).configuration() &&
+                      off.plan(lossy, rows).configuration() == off.plan(stock, rows).configuration() &&
+                      on.plan(lossy, 1, LinearEpilogue::None, nullptr, rows).configuration() == plan.configuration(),
+                  "wrong Glimmer lossy compact view, bf16 fallback or opt-out");
+          const auto need = plan.scratchSize();
+          require(!runs || need.partials == glimmerLossyBytes(n, k), "a Glimmer lossy plan lost its decode scratch");
+          require(need.input <= bound.input && need.sums <= bound.sums && need.partials <= bound.partials &&
+                      need.counters <= bound.counters,
+                  "a Glimmer lossy chunk's plan outgrew the reserved arena");
+          if (rows <= 512)
+            require(decode.plan(lossy, rows).configuration() == decode.plan(stock, rows).configuration(),
+                    "Glimmer lossy walk changed decode");
+        }
+      }
+  };
+  for (uint32_t f : {GGUF_FMT_Q6K, GGUF_FMT_NVFP4, GGUF_FMT_IQ2XS, GGUF_FMT_IQ2S, GGUF_FMT_IQ1M, GGUF_FMT_Q5K,
+                     GGUF_FMT_Q51, GGUF_FMT_IQ4NL, GGUF_FMT_IQ4XS, GGUF_FMT_MXFP4, GGUF_FMT_IQ1S})
+    for (auto [n, k] : {LinearMatrix{8704, 6656}, {6656, 4096}, {19968, 6656}, {6656, 19968}})
+      check(weights(k, {{f, n}}), GlimmerLossy);
+  check(weights(6656, {{GGUF_FMT_Q80, 4096}, {GGUF_FMT_Q6K, 4096}, {GGUF_FMT_Q80, 256}, {GGUF_FMT_Q80, 256}}),
+        GlimmerLossy | GlimmerQ80);
+  check(weights(6656, {{GGUF_FMT_Q4K, 4096}, {GGUF_FMT_IQ3XXS, 4096}, {GGUF_FMT_Q6K, 256}, {GGUF_FMT_Q6K, 256}}),
+        GlimmerLossy | GlimmerKQuant);
+  check(weights(6656, {{GGUF_FMT_Q80, 4096}, {GGUF_FMT_IQ3XXS, 4096}, {GGUF_FMT_Q5K, 256}, {GGUF_FMT_NVFP4, 256}}),
+        GlimmerLossy | GlimmerQ80 | GlimmerKQuant);
+  // No lossy format: a mix keeps the stock plans as without `lossy`; affine groups, float rows and a superblock
+  // short of 256 inputs keep them too; the exact walks keep theirs.
+  for (auto parts : {std::initializer_list<std::pair<uint32_t, uint32_t>>{{GGUF_FMT_Q80, 4096}, {GGUF_FMT_Q4K, 4096}},
+                     {{GGUF_FMT_AF4G64, 4096}, {GGUF_FMT_Q6K, 4096}},
+                     {{GGUF_FMT_Q6K, 4096}, {GGUF_FMT_FP8, 4096}}}) {
+    auto other = weights(6656, parts);
+    other.enableGlimmerFormats(true);
+    require(!other.glimmerFormats(), "a Glimmer lossy walk on a mix it does not take");
+  }
+  {
+    auto odd = weights(6656 - 64, {{GGUF_FMT_NVFP4, 4096}});
+    odd.enableGlimmerFormats(true);
+    require(!odd.glimmerFormats(), "a Glimmer lossy walk past whole 256-input superblocks");
+  }
+  for (uint32_t f : {GGUF_FMT_Q80, GGUF_FMT_Q4K, GGUF_FMT_IQ3XXS, GGUF_FMT_AF4G64}) {
+    auto exact = weights(6656, {{f, 4096}}), lossy = exact;
+    exact.enableGlimmerFormats(false);
+    lossy.enableGlimmerFormats(true);
+    require(lossy.glimmerFormats() == exact.glimmerFormats() && lossy.shape() == exact.shape(),
+            "`lossy` changed an exact Glimmer walk");
+  }
+}
+
+// Exercise all 4096 pairs, including corrupt high bits in the second block.
+void q4kPrefillPlans() {
+  std::array<uint8_t, 32> headers{};
+  require(!uniformQ4KHeaders({}) && !uniformQ4KHeaders(std::span(headers).first(31)),
+          "missing or incomplete Q4_K headers passed verification");
+  for (uint32_t s = 0; s < 64; ++s)
+    for (uint32_t m = 0; m < 64; ++m) {
+      for (size_t j = 0; j < 4; ++j) {
+        headers[20 + j] = s | ((s >> 4) << 6);
+        headers[24 + j] = m | ((m >> 4) << 6);
+        headers[28 + j] = (m << 4) | (s & 15);
+      }
+      require(uniformQ4KHeaders(headers), "repeated Q4_K pair refused");
+      for (size_t bit = 0; bit < 96; ++bit) {
+        auto changed = headers;
+        changed[20 + bit / 8] ^= 1u << (bit % 8);
+        require(!uniformQ4KHeaders(changed), "a changed Q4_K subblock passed verification");
+      }
+    }
+  constexpr uint32_t n = 6656, k = 19968;
+  const auto planes = [](uint32_t format) { return QuantizedSegment::planes(format, n, k, {}, {}, {}); };
+  Projection down(n, k, BlockWeights{{planes(GGUF_FMT_Q4K)}});
+  const Projection plain = down;
+  down.enableQ4KPrefill();
+  auto other = planes(GGUF_FMT_Q80);
+  other.columnOffset = n;
+  Projection mixed(2 * n, k, BlockWeights{{planes(GGUF_FMT_Q4K), other}});
+  mixed.enableQ4KPrefill();
+  require(!mixed.shape().q4kCandidate && !plain.shape().q4kCandidate && !down.q4kPrefill() &&
+              down.leadingInputs(4096).shape().q4kCandidate && down.shape().int8Walk() && !plain.shape().int8Walk(),
+          "Q4_K reservation lost on a view or enabled for unverified weights");
+  // Muse Glimmer's shapes (packed QKV, attention output, gate/up and down, and
+  // the GPU's part of the last two beside the Neural Engine) on a 64-core
+  // Apple10: the int8 tile from 16 of its tiles a core, below that exactly the
+  // plan of bf16 activations, and so for down's tail band (209 to 288 rows);
+  // every chunk past the decode tiles on 16 cores, and on any core count for the
+  // other formats the tile takes.
+  for (const uint32_t cores : {16u, 64u}) {
+    auto gpu = device(10);
+    gpu.gpuCoreCount = cores;
+    const auto calibration = KernelCalibration::of(gpu);
+    const ExecutionPlans plans(gpu, Int8Activations::On);
+    const auto unit = unitFormats(down.shape());
+    auto af4g64 = unit;
+    af4g64.q4kPrefill = false;
+    require(unit.q4kPrefill && unit.prefillInt8Takes, "a Q4_K candidate shape lost its unit flag");
+    struct GlimmerShape {
+      LinearMatrix matrix;
+      uint32_t from, tailFrom = 0, tailTo = 0;
+    };
+    for (const auto [matrix, from, tailFrom, tailTo] :
+         {GlimmerShape{{8704, 6656}, 97}, {{6656, 4096}, 129}, {{19968, 6656}, 65}, {{17408, 6656}, 65},
+          {{6656, 19968}, 129, 209, 288}, {{6656, 17408}, 129, 209, 288}}) {
+      ProjectionShape shape = down.shape();
+      shape.outputSize = matrix.outputSize, shape.inputSize = matrix.inputSize;
+      const auto bound = plans.linear().scratchSize(shape, 2048);
+      for (uint32_t rows = 1; rows <= 2048; ++rows) {
+        const LinearWorkload w{matrix, rows};
+        const auto selected = selectProjection(calibration, Int8Activations::On, StepKind::Prefill, w, unit);
+        const auto stock = selectProjection(calibration, Int8Activations::Off, StepKind::Prefill, w, unit);
+        const bool int8 = rows > kMaximumDecodeTileRows &&
+                          (cores == 16 || (rows >= from && (rows < tailFrom || rows > tailTo)));
+        require(int8 ? selected.tile == LinearTile::GgufPrefillInt8 : selected == stock,
+                "a Glimmer Q4_K chunk left the int8 tile or the plan of bf16 activations at its rows");
+        require((rows > kMaximumDecodeTileRows) ==
+                    (selectProjection(calibration, Int8Activations::On, StepKind::Prefill, w, af4g64).tile ==
+                     LinearTile::GgufPrefillInt8),
+                "the Q4_K bound reached another format's int8 tile");
+        const auto needed = Linear::plan(w, selected, FloatOutput::BFloat16).scratchSize();
+        require(needed.input <= bound.input && needed.sums <= bound.sums && needed.partials <= bound.partials &&
+                    needed.counters <= bound.counters,
+                "a Glimmer Q4_K chunk's plan outgrew the arena of its shape");
+      }
+    }
+  }
+  for (uint32_t family : {9u, 10u, 11u}) {
+    const ExecutionPlans on(device(family), Int8Activations::On), off(device(family), Int8Activations::Off);
+    for (uint32_t rows : {1u, 32u, 64u, 65u, 512u, 2048u}) {
+      const LinearWorkload w{{n, k}, rows};
+      const auto tile = [&](const Linear &linear, StepKind step) {
+        return selectProjection(linear.calibration(), linear.int8Activations(), step, w, unitFormats(down.shape())).tile;
+      };
+      const bool take = family >= 10 && rows > 64;
+      require((tile(on.linear(), StepKind::Prefill) == LinearTile::GgufPrefillInt8) == take &&
+                  tile(off.linear(), StepKind::Prefill) != LinearTile::GgufPrefillInt8 &&
+                  tile(on.draftLinear(), StepKind::Prefill) != LinearTile::GgufPrefillInt8 &&
+                  tile(on.decodeLinear(), StepKind::Decode) != LinearTile::GgufPrefillInt8 &&
+                  on.linear().plan(down, rows).configuration() == on.linear().plan(plain, rows).configuration(),
+              "Q4_K prefill did not honor verification, device, step or activation policy");
+      if (!take) continue;
+      const auto bound = on.linear().scratchSize(down.shape(), rows);
+      require(bound.input >= gguf_prefill_int8_table_bytes(k, prefillStorageRows(rows)) &&
+                  bound.sums >= gguf_prefill_int8_scale_bytes(k, prefillStorageRows(rows)),
+              "Q4_K codes or scales outside the arena");
+    }
+  }
+}
+
 // A DFlash2 draft's plans (draftLinear) keep bf16 activations, int8
 // activations on or off: the 27B draft's context projection, prepared af4g64,
 // prefills a full chunk on the bf16 prefill tile where the target's plans
@@ -670,6 +953,7 @@ void precisionLineNamesWhatThePlansSelect() {
         const std::string before = plans.activationsDescription(layout, model.attentionQueryHeads, context, paged, relative);
         require(!names(before, "prefill chunks") && !names(before, "PQ2_0") &&
                     names(before, "attention queries") == queries &&
+                    names(before, "PV8") == (queries && PagedAttention::glimmerInt8PV(layout)) &&
                     (queries || before == "auto, bf16 throughout for this model on this GPU") &&
                     off.activationsDescription(layout, model.attentionQueryHeads, context, paged, relative) == "bf16",
                 where + "the precision line named what no plan selected: " + before);
@@ -807,6 +1091,9 @@ int main() {
   try {
     baselinePlans();
     int8ActivationsSetting();
+    q4kPrefillPlans();
+    glimmerFormatPlans();
+    glimmerLossyPlans();
     precisionLineNamesWhatThePlansSelect();
     draftPlans();
     ggufMoePlans();

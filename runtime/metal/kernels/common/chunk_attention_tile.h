@@ -32,8 +32,25 @@
 // kept. FP16 holds three bits more of a weight than the BF16 the accelerator
 // multiplies as fast. A weight more than 2^18 below the first step's largest
 // keeps fewer bits, and one 2^29 below it none.
+//
+// With Int8PV (Muse Glimmer's full-history chunks, opt-in) a step's weights,
+// each times its value scale, become INT8 codes instead: 0 to 127 against
+// the row's largest of the step's 128 keys, which a third barrier shares
+// among the simdgroups. The step's four page products then add in INT32 and
+// fold into the FP32 output once, times that scale over 127. The row's sum
+// still adds the FP32 weights, so only the numerator's weights are rounded.
 
 constant constexpr uint SplashChunkRows = SPLASH_ATTENTION_CHUNK_PART_ROWS;
+
+// Muse Glimmer's opt-in INT8 weights (PagedAttention::glimmerInt8PV): a
+// step's codes [page][row][token], each (page, row)'s largest weight, from
+// which every simdgroup takes a row's scale for the step, and the rows' query
+// codes [row][dimension], which the other q8q chunks keep in their slot.
+template <uint Pages, uint HeadDim> struct SplashChunkInt8Weights {
+  int8_t codes[Pages * SplashChunkRows * SplashKvPageTokens];
+  float scales[Pages * SplashChunkRows];
+  alignas(16) int8_t queries[SplashChunkRows * HeadDim];
+};
 
 // A part's threadgroup memory: the step's weights [page][row][token], each
 // row's reference, running sum of weights, rescale and score scale, a value a
@@ -41,9 +58,11 @@ constant constexpr uint SplashChunkRows = SPLASH_ATTENTION_CHUNK_PART_ROWS;
 // whose reference a step raises, a bit each. The sums lie here, as the
 // references do, and not in the lanes that score a row, whose registers lost
 // some of them over the steps under macOS 27's shader validation.
-template <uint HeadDim> struct SplashChunkScratch {
+template <uint HeadDim, bool Int8PV = false> struct SplashChunkScratch {
   static constexpr constant uint Simdgroups = HeadDim / 32, Pages = Simdgroups;
-  alignas(16) half weights[Pages * SplashChunkRows * SplashKvPageTokens];
+  using Weights = conditional_t<Int8PV, SplashChunkInt8Weights<Pages, HeadDim>,
+                                half[Pages * SplashChunkRows * SplashKvPageTokens]>;
+  alignas(16) Weights weights;
   float reference[SplashChunkRows];
   float sums[SplashChunkRows];
   float rescale[SplashChunkRows];
@@ -260,6 +279,63 @@ inline SplashChunkPart splash_chunk_part(constant SplashAttentionChunkParams &ch
   return result;
 }
 
+// A page's scores of Muse Glimmer's INT8 weights (Int8PV) on a plain step,
+// over four 32-input slices of 16x32x32 fragments, each page operand loaded
+// once for both halves of the rows. The integer products and their order are
+// the 16-input fragments', so the scores' bits too; a layer of 1,024 rows after
+// 32K to 512K tokens took 2-4% less on the 64-core M5 Ultra.
+template <class Key, class Scores>
+__attribute__((always_inline)) inline void splash_chunk_qk32(threadgroup const int8_t *queries,
+                                                             device const Key *keys, ushort2 at,
+                                                             thread Scores &scores) {
+  constexpr auto set = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto add =
+      matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<set, execution_simdgroup> start;
+  matmul2d<add, execution_simdgroup> accumulate;
+  auto q = start.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
+  auto k = start.template get_right_input_cooperative_tensor<int8_t, int8_t, int>();
+  auto lo = start.template get_destination_cooperative_tensor<decltype(q), decltype(k), int>();
+  auto hi = start.template get_destination_cooperative_tensor<decltype(q), decltype(k), int>();
+#pragma unroll
+  for (ushort d = 0; d < 128; d += 32) {
+#pragma unroll
+    for (ushort t = 0; t < 2; ++t)
+#pragma unroll
+      for (ushort j = 0; j < 4; ++j) {
+        const char4 v = *reinterpret_cast<device const char4 *>(keys + (at.y + 8 * j) * 128 + d + 16 * t + at.x);
+#pragma unroll
+        for (ushort i = 0; i < 4; ++i)
+          k[4 * (4 * t + j) + i] = v[i];
+      }
+    // Rows base to base + 15 into out, the two halves laid consecutively in
+    // the 32-row scores as MatmulLaneQuads holds them.
+    const auto half_rows = [&](ushort base, thread auto &out) __attribute__((always_inline)) {
+#pragma unroll
+      for (ushort t = 0; t < 2; ++t)
+#pragma unroll
+        for (ushort r = 0; r < 2; ++r) {
+          const char4 v = *reinterpret_cast<threadgroup const char4 *>(
+              queries + (base + at.y + 8 * r) * 128 + d + 16 * t + at.x);
+#pragma unroll
+          for (ushort i = 0; i < 4; ++i)
+            q[4 * (2 * t + r) + i] = v[i];
+        }
+      if (d == 0)
+        start.run(q, k, out);
+      else
+        accumulate.run(q, k, out);
+    };
+    half_rows(0, lo);
+    half_rows(16, hi);
+  }
+#pragma unroll
+  for (ushort i = 0; i < 16; ++i) {
+    scores[i] = lo[i];
+    scores[i + 16] = hi[i];
+  }
+}
+
 // The prompt tile runs on MatmulLaneQuads. A lane owns dimensions x to
 // x + 3 of every 16, of the four tokens y + 8 j. Expand the page directly
 // into the right operand, sharing each scale between its two runs.
@@ -333,17 +409,17 @@ inline void splash_q4_chunk_values(SplashKvPageTensors<SplashKvQ4> page, uint li
 // reduce, and where the part pauses, the reference in its own units, for the
 // next pass. Int8Queries scores the rows' INT8 codes against INT8 keys, exact in
 // int32; the codes lie in the part's own slot, which nothing else reads
-// before its output.
+// before its output, or with Int8PV in threadgroup memory.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, bool Gated, typename CacheElement,
-          bool Int8Queries, bool GatesAfterQueries = false, class... Sinks>
+          bool Int8Queries, bool GatesAfterQueries = false, bool Int8PV = false, class... Sinks>
 inline void splash_attention_chunk_split(
     device bfloat *queries, device float *partials, device float *statistics, device const bfloat *packed_qkv,
     device bfloat *hidden, constant SplashAttentionChunkParams &chunk, constant ulong *page_tables, uint s,
     SplashAttentionRows rows, uint kv_head, SplashChunkPart part, uint split,
-    threadgroup SplashChunkScratch<HeadDim> &scratch, ushort lane, ushort simd_group, Sinks... sinks) {
+    threadgroup SplashChunkScratch<HeadDim, Int8PV> &scratch, ushort lane, ushort simd_group, Sinks... sinks) {
   using Lanes = MatmulLaneQuads;
   constexpr ushort N = SplashKvPageTokens, M = SplashChunkRows, D = HeadDim;
-  constexpr ushort Pages = SplashChunkScratch<HeadDim>::Pages;
+  constexpr ushort Pages = SplashChunkScratch<HeadDim, Int8PV>::Pages;
   constexpr ushort Run = Lanes::Run, Stride = Lanes::Stride, Runs = 32 / Stride;
   constexpr ushort OwnRows = M / 8;
   static_assert(OwnRows * Runs * Run == M, "a lane holds a row's eight tokens");
@@ -353,6 +429,10 @@ inline void splash_attention_chunk_split(
   constexpr bool Quantized = SplashKvFormat<CacheElement>::TokenScales;
   static_assert(Quantized || !Int8Queries, "INT8 queries take INT8 keys");
   using QueryElement = conditional_t<Int8Queries, int8_t, bfloat>;
+  constexpr bool SlotCodes = Int8Queries && !Int8PV;
+  static_assert(!Int8PV || (Int8Queries && !Packed && GatesAfterQueries && Gated && !Window && KVHeads == 2 &&
+                            QueryHeadsPerKVHead == 16 && HeadDim == 128 && M == 32 && N == 32),
+                "INT8 weights are for Glimmer's full-history q8q chunks");
   using Score = conditional_t<Int8Queries, int, float>;
   using Few = vec<float, Run>;
   constant SplashAttentionParams &params = chunk.attention;
@@ -371,8 +451,9 @@ inline void splash_attention_chunk_split(
   constexpr auto qk_descriptor =
       matmul2d_descriptor(M, N, Slice, false, true, false,
                           Packed ? matmul2d_descriptor::mode::multiply_accumulate : matmul2d_descriptor::mode::multiply);
-  constexpr auto pv_descriptor =
-      matmul2d_descriptor(M, 32, N, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto pv_descriptor = matmul2d_descriptor(
+      M, 32, N, false, true, false,
+      Int8PV ? matmul2d_descriptor::mode::multiply : matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<qk_descriptor, execution_simdgroup> qk;
   matmul2d<pv_descriptor, execution_simdgroup> pv;
   const auto key_tokens = [](device Staged *keys) __attribute__((always_inline)) {
@@ -402,7 +483,7 @@ inline void splash_attention_chunk_split(
     for (ushort i = 0; i < Run; ++i)
       running[e + i] = value[i];
   }
-  if (Int8Queries && part.resumes)
+  if (SlotCodes && part.resumes)
     threadgroup_barrier(mem_flags::mem_device);
 
   // The rows' queries, and each row's score scale in powers of two. A row past
@@ -428,10 +509,17 @@ inline void splash_attention_chunk_split(
         finite = finite && !int8_activation_not_finite(query[q]);
       }
       const Int8Block block = int8_activation_block(simd_max(largest));
-      device char4 *codes = reinterpret_cast<device char4 *>(scored + row * D);
+      if constexpr (Int8PV) {
+        threadgroup char4 *codes = reinterpret_cast<threadgroup char4 *>(scratch.weights.queries + row * D);
 #pragma unroll
-      for (ushort q = 0; q < Quads; ++q)
-        codes[lane + 32 * q] = char4(int8_activation_code(float4(query[q]), block.inverse));
+        for (ushort q = 0; q < Quads; ++q)
+          codes[lane + 32 * q] = char4(int8_activation_code(float4(query[q]), block.inverse));
+      } else {
+        device char4 *codes = reinterpret_cast<device char4 *>(scored + row * D);
+#pragma unroll
+        for (ushort q = 0; q < Quads; ++q)
+          codes[lane + 32 * q] = char4(int8_activation_code(float4(query[q]), block.inverse));
+      }
       const float scale = as_type<float>(int8_activation_bits(block.scale, simd_all(finite)));
       if (lane == 0)
         scratch.scales[row] = row < part.active ? ScoreScale * scale : 0.0f;
@@ -448,9 +536,17 @@ inline void splash_attention_chunk_split(
   }
   if (thread_index == 0)
     atomic_store_explicit(&scratch.raised[0], part.resumes ? 0u : ~0u, memory_order_relaxed);
-  threadgroup_barrier(Int8Queries ? mem_flags::mem_threadgroup | mem_flags::mem_device : mem_flags::mem_threadgroup);
+  threadgroup_barrier(SlotCodes ? mem_flags::mem_threadgroup | mem_flags::mem_device : mem_flags::mem_threadgroup);
 
   auto query_rows = tensor(scored, extents<int, Slice, M>(), array<int, 2>{1, D});
+  // Int8PV's lie in threadgroup memory.
+  threadgroup int8_t *int8_pv_queries = nullptr;
+  if constexpr (Int8PV)
+    int8_pv_queries = scratch.weights.queries;
+  const auto pv_query_rows = [&]() __attribute__((always_inline)) {
+    return tensor(int8_pv_queries, extents<int, D, M>(), array<int, 2>{1, D});
+  };
+  using QueryRows = conditional_t<Int8PV, decltype(pv_query_rows()), decltype(query_rows)>;
   device const SplashKvPage *page_table = splash_attention_page_table(page_tables, params, s);
   const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing(params.kv, kv_head);
   const SplashAttentionWholePages whole = splash_attention_whole_pages<Window>(
@@ -463,11 +559,14 @@ inline void splash_attention_chunk_split(
   // shape), at most 4%.
   const auto step = [&](uint first, bool raise, auto general) __attribute__((always_inline)) {
     constexpr bool General = decltype(general)::value;
+    // Int8PV's plain steps score in K32 slices and sum their weights past the
+    // products (2-4% less at 32K-512K tokens, the same bits).
+    constexpr bool Int8PVPlain = Int8PV && !General;
     const uint page = first + simd_group;
     const bool held = !General || page < page_end;
     SplashKvPageTensors<CacheElement> tensors{};
     auto scores = qk.template get_destination_cooperative_tensor<
-        decltype(query_rows), decltype(key_tokens(nullptr)), Score>();
+        QueryRows, decltype(key_tokens(nullptr)), Score>();
     if (held) {
       tensors = addressing.page(page_table[page]);
       if constexpr (Packed) {
@@ -484,7 +583,13 @@ inline void splash_attention_chunk_split(
         }
       } else {
         auto keys = key_tokens(tensors.keys);
-        qk.run(query_rows, keys, scores);
+        if constexpr (Int8PVPlain) {
+          splash_chunk_qk32(int8_pv_queries, tensors.keys, at, scores);
+        } else if constexpr (Int8PV) {
+          auto int8_pv_rows = pv_query_rows();
+          qk.run(int8_pv_rows, keys, scores);
+        } else
+          qk.run(query_rows, keys, scores);
       }
     }
     // The scales of the keys or values of run j of the lane's columns.
@@ -542,11 +647,14 @@ inline void splash_attention_chunk_split(
     // A row's weights summed, and the largest value scale among the tokens it
     // sees: all of a plain step's, and of a general one's its own, so that no
     // token past its end moves its bits.
+    Few folded[OwnRows][Runs];
+    float step_scale[OwnRows];
     float added[OwnRows], largest_scale[General ? OwnRows : 1];
 #pragma unroll
     for (ushort r = 0; r < OwnRows; ++r) {
       added[r] = 0.0f;
-      largest_scale[General ? r : 0] = Quantized ? 0.0f : 1.0f;
+      // Even a page of zero values can overflow the unscaled sum.
+      largest_scale[General ? r : 0] = Int8PV ? SplashChunkLeastValueScale : Quantized ? 0.0f : 1.0f;
     }
     if (held) {
 #pragma unroll
@@ -560,15 +668,16 @@ inline void splash_attention_chunk_split(
         for (ushort r = 0; r < OwnRows; ++r) {
           const ushort row = y + 8 * r;
           Few weight = fast::exp2(scaled(row, r, j, keys, Few(-scratch.reference[row])));
-          vec<half, Run> weighted = vec<half, Run>(weight * values);
+          using Weighted = conditional_t<Int8PV, Few, vec<half, Run>>;
+          using Bits = conditional_t<Int8PV, vec<uint, Run>, vec<ushort, Run>>;
+          Weighted weighted = Weighted(weight * values);
           if constexpr (General) {
             const vec<bool, Run> visible = seen(row, j);
             weight = select(Few(0.0f), weight, visible);
             // A token a row does not see weighs nothing whatever its scales
             // hold, a NaN of a request before too: by its bits, as fast math
             // may take 0 x NaN for 0.
-            weighted = as_type<vec<half, Run>>(
-                select(vec<ushort, Run>(0), as_type<vec<ushort, Run>>(weighted), visible));
+            weighted = as_type<Weighted>(select(Bits(0), as_type<Bits>(weighted), visible));
             if constexpr (Quantized)
 #pragma unroll
               for (ushort i = 0; i < Run; ++i)
@@ -577,10 +686,21 @@ inline void splash_attention_chunk_split(
 #pragma unroll
           for (ushort i = 0; i < Run; ++i)
             added[r] += weight[i];
-          *reinterpret_cast<threadgroup vec<half, Run> *>(
-              scratch.weights + (simd_group * M + row) * N + Stride * j + x) = weighted;
+          if constexpr (Int8PV)
+            folded[r][j] = weighted;
+          else
+            *reinterpret_cast<threadgroup vec<half, Run> *>(
+                scratch.weights + (simd_group * M + row) * N + Stride * j + x) = weighted;
         }
       }
+      // A step about to start over may have overflowed: its weights, bounded
+      // by their bits, still convert. An accepted weight is far below it.
+      if constexpr (Int8PV)
+#pragma unroll
+        for (ushort r = 0; r < OwnRows; ++r)
+#pragma unroll
+          for (ushort j = 0; j < Runs; ++j)
+            folded[r][j] = as_type<Few>(min(as_type<uint4>(folded[r][j]), uint4(as_type<uint>(SplashChunkMostWeight))));
       if (!raise)
 #pragma unroll
         for (ushort r = 0; r < OwnRows; ++r)
@@ -588,11 +708,83 @@ inline void splash_attention_chunk_split(
             atomic_fetch_or_explicit(&scratch.raised[splash_chunk_raised_word<M>(y + 8 * r)],
                                      1u << splash_chunk_raised_place<M>(y + 8 * r), memory_order_relaxed);
     }
-    splash_chunk_reduce_weights<M>(scratch, added, at, simd_group);
+    if constexpr (Int8PV) {
+      // Each row's largest folded weight of this simdgroup's page, then of
+      // the step's pages: one scale a row for the step's four products.
+#pragma unroll
+      for (ushort r = 0; r < OwnRows; ++r) {
+        float peak = 0.0f;
+        if (held)
+#pragma unroll
+          for (ushort j = 0; j < Runs; ++j)
+#pragma unroll
+            for (ushort i = 0; i < Run; ++i)
+              peak = max(peak, folded[r][j][i]);
+        peak = matmul_row_max(peak);
+        if (x == 0)
+          scratch.weights.scales[simd_group * M + y + 8 * r] = peak;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if constexpr (Int8PVPlain)
+        splash_chunk_reduce_weights<M>(scratch, added, at, simd_group);
+#pragma unroll
+      for (ushort r = 0; r < OwnRows; ++r) {
+        const ushort row = y + 8 * r;
+        float peak = 0x1p-100f;
+#pragma unroll
+        for (ushort p = 0; p < Pages; ++p)
+          peak = max(peak, scratch.weights.scales[p * M + row]);
+        step_scale[r] = peak * (1.0f / 127.0f);
+        const float inverse = 127.0f / peak;
+        // Nonnegative, at most 127.5: the conversion's truncation rounds.
+        if (held)
+#pragma unroll
+          for (ushort j = 0; j < Runs; ++j)
+            *reinterpret_cast<threadgroup char4 *>(scratch.weights.codes + (simd_group * M + row) * N + Stride * j +
+                                                   x) = char4(fma(folded[r][j], Few(inverse), Few(0.5f)));
+      }
+    }
+    if constexpr (!Int8PVPlain)
+      splash_chunk_reduce_weights<M>(scratch, added, at, simd_group);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!raise && splash_chunk_raises<M>(scratch))
       return false;
-    splash_chunk_sum_weights<M>(scratch, thread_index);
+    if constexpr (!Int8PVPlain)
+      splash_chunk_sum_weights<M>(scratch, thread_index);
+    if constexpr (Int8PV) {
+      constexpr auto acc_descriptor =
+          matmul2d_descriptor(M, 32, N, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+      matmul2d<acc_descriptor, execution_simdgroup> accumulate;
+      const auto page_codes = [&](ushort p) __attribute__((always_inline)) {
+        return tensor(scratch.weights.codes + p * M * N, extents<int, N, M>(), array<int, 2>{1, N});
+      };
+      // The step's pages share each row's scale: their products add in
+      // INT32, at most 4 * 32 * 127 * 127, and fold once.
+      auto values0 = value_columns(addressing.page(page_table[first]).values + simd_group * 32 * N);
+      auto codes0 = page_codes(0);
+      auto product = pv.template get_destination_cooperative_tensor<decltype(codes0), decltype(values0), int>();
+      pv.run(codes0, values0, product);
+#pragma unroll
+      for (ushort p = 1; p < Pages; ++p) {
+        if (General && first + p >= page_end)
+          break;
+        auto values = value_columns(addressing.page(page_table[first + p]).values + simd_group * 32 * N);
+        auto codes = page_codes(p);
+        accumulate.run(codes, values, product);
+      }
+      // Independent of the products: between the last and its fold.
+      if constexpr (Int8PVPlain)
+        splash_chunk_sum_weights<M>(scratch, thread_index);
+#pragma unroll
+      for (ushort r = 0; r < OwnRows; ++r)
+#pragma unroll
+        for (ushort j = 0; j < Runs; ++j)
+#pragma unroll
+          for (ushort i = 0; i < Run; ++i) {
+            const ushort e = Lanes::element(r, j, Runs) + i;
+            running[e] = fma(float(product[e]), step_scale[r], running[e]);
+          }
+    } else
 #pragma unroll
     for (ushort p = 0; p < Pages; ++p) {
       if (General && first + p >= page_end)
@@ -628,7 +820,7 @@ inline void splash_attention_chunk_split(
   }
 
   // Below, partials take the codes' place, which no simdgroup then still reads.
-  if (Int8Queries)
+  if (SlotCodes)
     threadgroup_barrier(mem_flags::mem_device);
   if (thread_index < M) {
     // The statistics' maximum, in the scores' natural units.
@@ -682,11 +874,11 @@ __attribute__((always_inline)) inline SplashChunkPlace splash_chunk_place(consta
 
 // The split of a chunk's dispatch.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, bool Gated, typename CacheElement,
-          bool Int8Queries, bool GatesAfterQueries = false, class... Sinks>
+          bool Int8Queries, bool GatesAfterQueries = false, bool Int8PV = false, class... Sinks>
 inline void splash_attention_chunk_phase(
     device bfloat *queries, device float *partials, device float *statistics, device const bfloat *packed_qkv,
     device bfloat *hidden, device const SplashLaneRows *layout, constant SplashAttentionChunkParams &chunk,
-    constant ulong *page_tables, threadgroup SplashChunkScratch<HeadDim> &scratch, uint group, ushort lane,
+    constant ulong *page_tables, threadgroup SplashChunkScratch<HeadDim, Int8PV> &scratch, uint group, ushort lane,
     ushort simd_group, Sinks... sinks) {
   constant SplashAttentionParams &params = chunk.attention;
   const uint s = chunk.place_sequence[(group / KVHeads) >> chunk.entry_shift];
@@ -700,7 +892,7 @@ inline void splash_attention_chunk_phase(
   if (!part.active || split >= part.written)
     return;
   splash_attention_chunk_split<KVHeads, QueryHeadsPerKVHead, HeadDim, Window, Gated, CacheElement, Int8Queries,
-                               GatesAfterQueries>(
+                               GatesAfterQueries, Int8PV>(
       queries, partials, statistics, packed_qkv, hidden, chunk, page_tables, s, rows, kv_head, part, split, scratch,
       lane, simd_group, sinks...);
 }

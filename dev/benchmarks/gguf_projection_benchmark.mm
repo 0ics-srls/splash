@@ -5,7 +5,10 @@
 // K split, the measurements behind the tile rule and split law of runtime/ops/KernelCalibration.hpp:
 //   gguf-projection-benchmark <metallib> <fmt[+fmt+fmt]> <N[+N+N]> <K> [none|residual|gateup|logits|mix|low] [rounds]
 //                             [prefill=R[,R...]|rows=R[,R...]]
-// The projection has one segment per format and width (up to three, fused, no epilogue), each a multiple of 64 columns.
+// One segment per format and width, up to three (four for prefill), each a multiple of 64 columns.
+// Fused segments take no epilogue. SPLASH_GLIMMER_INT8_PREFILL=1 takes Muse Glimmer 1.5's walks on the int8 prefill
+// tile (Projection::enableGlimmerFormats) where the weights' formats have one, their lossy decode pass too unless
+// SPLASH_GLIMMER_INT8_LOSSY=0; GGUF_PROJECTION_Q4K=pairs keeps a Q4_K block's eight scale and minimum pairs.
 // With rows=, it times a decode step's tiles at those row counts alone, up to a step's most rows (512): the matrix tile
 // at each, the staged tile and its row groups up to the device's most (ops::stagedRowGroups), and past 32 rows the bf16
 // prefill tile (prefill) beside them; a gate/up pair takes at most 64 rows. mix and low are a hyper-connection
@@ -15,7 +18,7 @@
 // With prefill=, it times the bf16 prefill tile instead, one case per chunk of R rows (more than 32), the staged tile
 // and its row groups up to the device's most at every K split on the policy's walk too, and past 64 the decode tiles'
 // two passes, a plan of 64 rows and one of the rest (passes64), and for segments the int8 prefill tile takes
-// (quant_prefill_int8_format) that tile (prefill int8) and its GEMM alone on the codes
+// (quant_prefill_int8_format or uniform Q4_K) that tile (prefill int8) and its GEMM alone on the codes
 // the scratch holds (int8 codes, as a SwiGLU's up runs on its gate's); gateup is then the up projection's gated
 // epilogue, and logits the vocabulary head's plain projection into fp32 rows, on the decode tiles alone. Each median
 // is followed by the first and third quartiles of its rounds. The weights stay DRAM-cold: a command streams every copy of a ring of at least 384 MiB once, each
@@ -267,7 +270,7 @@ int main(int argc, char **argv) {
                                   : epilogueName != "gateup"   ? LinearEpilogue::None
                                   : prefill                    ? LinearEpilogue::UpWithGate
                                                                : LinearEpilogue::GateUp;
-    if (formats.size() != widths.size() || formats.size() > 3 ||
+    if (formats.size() != widths.size() || formats.size() > (prefill ? 4u : 3u) ||
         (formats.size() > 1 && epilogue != LinearEpilogue::None) ||
         (epilogue == LinearEpilogue::None && epilogueName != "none" && !logits) || !rounds || (hyper && !decodeRows) ||
         (prefill && (prefillRows.empty() ||
@@ -275,8 +278,9 @@ int main(int argc, char **argv) {
         std::any_of(rowCounts.begin(), rowCounts.end(), [&](uint32_t r) {
           return !r || r > (epilogue == LinearEpilogue::GateUp ? kMaximumDecodeTileRows : SPLASH_MAXIMUM_STEP_ROWS);
         })) {
-      std::cerr << "one format per width, at most three, fused projections take no epilogue; prefill takes chunks "
-                   "of more than 32 rows, rows= steps of 1 to 512, a gate/up pair of 64, mix and low rows= alone\n";
+      std::cerr << "one format per width, at most three (four for prefill), fused projections take no epilogue; "
+                   "prefill takes chunks of more than 32 rows, rows= steps of 1 to 512, a gate/up pair of 64, mix and "
+                   "low rows= alone\n";
       return 2;
     }
     try {
@@ -296,7 +300,12 @@ int main(int argc, char **argv) {
         const uint32_t n = uint32_t(std::stoul(widths[i]));
         if (f == FMT_COUNT || !n || n % GGUF_TILE_COLUMNS || !K || K % 64)
           throw std::invalid_argument("bad segment " + formats[i]);
-        images.push_back({f, n, N, repack(f, makeNative(f, n, K, rng), n, K, nullptr)});
+        auto native = makeNative(f, n, K, rng);
+        // Glimmer's own checkpoint repeats one pair a Q4_K block; GGUF_PROJECTION_Q4K=pairs keeps eight, as other
+        // Q4_K files hold them (Glimmer's K-quant walk).
+        const char *q4k = std::getenv("GGUF_PROJECTION_Q4K");
+        if (prefill && f == Q4K && !(q4k && std::string(q4k) == "pairs")) uniformQ4K(native);
+        images.push_back({f, n, N, repack(f, native, n, K, nullptr)});
         N += n;
         for (const std::vector<uint8_t> *plane : {&images.back().planes.w0, &images.back().planes.w1,
                                                   &images.back().planes.meta})
@@ -331,18 +340,36 @@ int main(int argc, char **argv) {
           decodeLinear(backend.capabilities(), Int8Activations::On, StepKind::Decode);
       const bool fine = linear.calibration().projection.fineStagedRows;
       const uint32_t mostStagedRows = fine ? kMaximumFineStagedRows : kMaximumStagedRows;
+      // Compare with the stock plan on the very same weights. Only the forced
+      // int8 cases opt into the uniform-header interpretation.
+      const Projection stock = ring.front();
+      if (prefill && linear.calibration().projection.prefillInt8)
+        for (Projection &p : ring) {
+          p.enableQ4KPrefill();
+          if (const char *glimmer = std::getenv("SPLASH_GLIMMER_INT8_PREFILL"); glimmer && std::string(glimmer) == "1") {
+            const char *lossy = std::getenv("SPLASH_GLIMMER_INT8_LOSSY");
+            p.enableGlimmerFormats(!(lossy && std::string(lossy) == "0"));
+          }
+        }
+      if (prefill) std::printf("Glimmer walks on the weights: %u\n", ring.front().glimmerFormats());
       std::vector<Case> cases;
       for (const uint32_t rows : prefillRows) {
         const LinearWorkload w{{N, K}, rows, epilogue};
         // The policy's plan, a prefill chunk's, or a decode step's for the vocabulary head's fp32 rows.
-        const LinearConfig policy = (logits ? decodeLinear : linear).plan(w, ring.front()).configuration();
+        const LinearConfig policy = (logits ? decodeLinear : linear).plan(w, stock).configuration();
         const LinearConfig config{.tile = LinearTile::GgufPrefill};
         if (!logits)
           cases.push_back({"R" + std::to_string(rows), "prefill", Linear::plan(w, config, FloatOutput::BFloat16),
                            config == policy, {}});
-        if (!logits && std::all_of(images.begin(), images.end(),
-                                   [](const Image &i) { return quant_prefill_int8_format(i.format); })) {
-          const LinearConfig int8{.tile = LinearTile::GgufPrefillInt8};
+        if (!logits && (ring.front().q4kPrefill() || ring.front().glimmerLossySegments()) &&
+            policy.tile == LinearTile::GgufMatrix)
+          cases.push_back({"R" + std::to_string(rows), "matrix", Linear::plan(w, policy, destination), true, {}});
+        const bool regular = std::ranges::all_of(images, [](const Image &i) { return quant_prefill_int8_format(i.format); });
+        if (!logits &&
+            (regular || ring.front().q4kPrefill() || (ring.front().glimmerFormats() & (GlimmerKQuant | GlimmerLossy)))) {
+          const LinearConfig int8{.tile = LinearTile::GgufPrefillInt8,
+                                  .int8Sixteens = ring.front().glimmerKQuantSixteens(),
+                                  .int8Lossy = ring.front().glimmerLossySegments()};
           cases.push_back({"R" + std::to_string(rows), "prefill int8", Linear::plan(w, int8, FloatOutput::BFloat16),
                            int8 == policy, {}});
           cases.push_back({"R" + std::to_string(rows), "int8 codes", Linear::plan(w, int8, FloatOutput::BFloat16),
@@ -351,9 +378,9 @@ int main(int argc, char **argv) {
         // Chunks of more rows on the decode tiles in two passes, each on the device policy's plan of its rows
         // (passes64), as the vocabulary head runs a decode step past them.
         if (rows > kMaximumDecodeTileRows) {
-          const LinearPlan first = linear.plan({{N, K}, kMaximumDecodeTileRows, epilogue}, ring.front());
+          const LinearPlan first = linear.plan({{N, K}, kMaximumDecodeTileRows, epilogue}, stock);
           cases.push_back({"R" + std::to_string(rows), "passes64", first, false, {}, false,
-                           linear.plan({{N, K}, rows - kMaximumDecodeTileRows, epilogue}, ring.front())});
+                           linear.plan({{N, K}, rows - kMaximumDecodeTileRows, epilogue}, stock)});
         }
         // Chunks the staged tile or its row groups hold (stagedRowGroups) on them too, on a decode step's walk, at
         // every split; a decode step's plan marked ^.
@@ -541,11 +568,19 @@ int main(int argc, char **argv) {
       uint32_t next = 0;
       const auto time = [&](Case &c) {
         CommandGraph graph;
+        // Cases alternate and can overwrite scratch with another stride or layout.
+        // Prepare the exact input of this case outside its timed command.
+        if (c.codes) {
+          CommandGraph prepare;
+          addGgufPrefillInt8Quantize(prepare, input, scratch.input, scratch.sums, K, c.plan.workload().rows,
+                                     c.plan.storageRows(), ring.front().int8Order());
+          static_cast<void>(backend.submitCommandAsync(prepare.dispatches()).wait());
+        }
         const LinearBuffers b{.input = input, .output = output,
                               .residual = epilogue == LinearEpilogue::Residual || epilogue == LinearEpilogue::HyperMix
                                               ? residual : MetalBuffer{},
                               .gateScratch = gate, .scratch = scratch,
-                              .prepared = c.codes ? PreparedInput{input, LinearInput::Int8}
+                              .prepared = c.codes ? PreparedInput{input, LinearInput::Int8, ring.front().int8Order()}
                                           : c.plan.input() == LinearInput::Table16 ? table
                                                                                    : PreparedInput{}};
         const uint32_t step = epilogue == LinearEpilogue::GateUp ? 2 : 1;

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -61,6 +62,75 @@ LinearWorkload selectedWorkload(LinearWorkload w, uint32_t planOutputs) noexcept
 }
 
 } // namespace
+
+bool uniformQ4KHeaders(std::span<const uint8_t> headers) noexcept {
+  if (headers.empty() || headers.size() % 16) return false;
+  for (size_t i = 0; i < headers.size(); i += 16) {
+    // In each of the first two words, bits 0..5 of byte j hold group j,
+    // bits 6..7 the high bits of group j+4. Its low nibbles share word 3.
+    uint32_t words[3];
+    std::memcpy(words, headers.data() + i + 4, sizeof(words));
+    const uint32_t s = words[0] & 63, m = words[1] & 63;
+    constexpr uint32_t repeat = 0x01010101u;
+    if (words[0] != (s | ((s & 48) << 2)) * repeat || words[1] != (m | ((m & 48) << 2)) * repeat ||
+        words[2] != ((s & 15) | ((m & 15) << 4)) * repeat)
+      return false;
+  }
+  return true;
+}
+
+void Projection::enableGlimmerFormats(bool lossy) noexcept {
+  glimmerFormats_ = 0;
+  if (rotation || !inputSize || inputSize % GGUF_PREFILL_INT8_GROUP || weights_.segments.empty()) return;
+  bool q8 = false, affine = false, kquant = false, rounded = false;
+  for (const auto &s : weights_.segments) {
+    if (s.layout != QuantizedSegment::Layout::Planes || s.inputSize != inputSize) return;
+    if (s.formatId == GGUF_FMT_Q80) q8 = true;
+    else if (s.formatId == GGUF_FMT_AF4G64 || s.formatId == GGUF_FMT_AF5G64) affine = true;
+    else if (glimmerKQuantFormat(s.formatId)) kquant = true;
+    else if (lossy && glimmerLossyFormat(s.formatId)) rounded = true;
+    else return;
+  }
+  // A projection with lossy formats (decode pass) beside any of Q8_0 (packed walk) and the K-quant walk's formats:
+  // each dispatch on its own walk. Without them a mix keeps the stock plans, as with `lossy` off.
+  if (rounded) {
+    if (affine || inputSize % 256) return;
+    glimmerFormats_ = GlimmerLossy | (q8 ? GlimmerQ80 : 0) | (kquant ? GlimmerKQuant : 0);
+    return;
+  }
+  // The K-quant walk reads whole 256-input superblocks.
+  if (kquant && (q8 || affine || inputSize % 256)) return;
+  glimmerFormats_ = kquant ? GlimmerKQuant : q8 != affine ? (q8 ? GlimmerQ80 : GlimmerAffine) : 0;
+}
+
+Int8Order Projection::int8Order() const noexcept {
+  // The int8 tile's last dispatch is of the last format to first appear in its segments (prefillSegments).
+  uint32_t last = 0;
+  for (size_t i = 0; i < weights_.segments.size(); ++i)
+    if (std::none_of(weights_.segments.begin(), weights_.segments.begin() + i,
+                     [&](const QuantizedSegment &s) { return s.kernelFormat() == weights_.segments[i].kernelFormat(); }))
+      last = weights_.segments[i].kernelFormat();
+  return int8Order(last);
+}
+
+void Projection::enableQ4KPrefill() noexcept {
+  q4kCandidate_ = !rotation && !weights_.segments.empty() && inputSize && inputSize % 256 == 0 &&
+                  std::ranges::all_of(weights_.segments, [this](const QuantizedSegment &s) {
+                    return s.layout == QuantizedSegment::Layout::Planes && s.formatId == GGUF_FMT_Q4K &&
+                           s.inputSize == inputSize;
+                  });
+  // The loader compacts an image whose Q4_K repeats one pair in every block
+  // (QuantizedSegment::uniformQ4K), verified there. An image it left whole
+  // (another tensor of it not uniform) is verified here. Reserved images
+  // have no contents. Their shape still sizes the same arena as the live
+  // image, even when the latter falls back to bf16.
+  uniformQ4K_ = q4kCandidate_ && std::ranges::all_of(weights_.segments, [](const QuantizedSegment &s) {
+    if (s.uniformQ4K) return true;
+    const auto *bytes = static_cast<const uint8_t *>(s.meta.contents());
+    return bytes && s.meta.sizeBytes() == uint64_t{s.outputSize} * (s.inputSize / 256) * 16 &&
+           uniformQ4KHeaders({bytes, s.meta.sizeBytes()});
+  });
+}
 
 std::optional<Projection> Projection::sideBySide(std::span<const Projection *const> projections) {
   // The fused dispatches run up to three segments (GgufDecodeFusedParams).
@@ -155,6 +225,9 @@ Projection Projection::rows(const metal::MetalBackend &backend, std::initializer
   Projection result(columns, inputSize, std::move(weights));
   result.destination = destination;
   result.rotation = rotation;
+  result.q4kCandidate_ = q4kCandidate_;
+  result.uniformQ4K_ = uniformQ4K_;
+  result.glimmerFormats_ = glimmerFormats_;
   result.lora = std::move(update);
   return result;
 }
@@ -168,6 +241,9 @@ Projection Projection::leadingInputs(uint32_t inputs) const {
   view.inputSize = inputs;
   Projection result(outputSize, inputs, BlockWeights{{std::move(view)}});
   result.planeInputs_ = inputSize;
+  result.q4kCandidate_ = q4kCandidate_;
+  result.uniformQ4K_ = uniformQ4K_;
+  result.glimmerFormats_ = glimmerFormats_;
   return result;
 }
 
@@ -460,7 +536,8 @@ PreparedInput Linear::addPlan(metal::CommandGraph &graph, LinearBuffers b, const
   // rows, which no other plan reads. The int8 prefill tile leaves its codes
   // and scales of the input in the table, for a next plan over the same rows.
   if (p.rotation) return {};
-  if (selected.configuration().tile == LinearTile::GgufPrefillInt8) return {b.input, LinearInput::Int8};
+  if (selected.configuration().tile == LinearTile::GgufPrefillInt8)
+    return {b.input, LinearInput::Int8, p.int8Order()};
   // Only quantized segments run the plan's tile: float segments alone leave
   // the scratch table as it was.
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
