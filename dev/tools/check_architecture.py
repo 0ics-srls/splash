@@ -230,10 +230,10 @@ NOTE_ALLOWANCE: dict[str, int] = {
     "dev/tests/engine/timing_profile_test.cpp": 1,
 }
 # runtime/engine's production lines, which go down unless the owner raises
-# them; why each raise was made is in the git log of this line. 0ics: 69 more
+# them; why each raise was made is in the git log of this line. 0ics: 71 more
 # for the persistent cache's order by use (SPLASH_0ICS_CACHE_BY_USE), 17 for
 # images with no ceiling (SPLASH_0ICS_NO_IMAGE_LIMITS).
-ENGINE_LINE_BUDGET = 37_402
+ENGINE_LINE_BUDGET = 37_404
 C_LIKE_SUFFIXES = SOURCE_SUFFIXES | {".swift"}
 HASH_COMMENT_SUFFIXES = {"", ".sh", ".bash", ".fish", ".mk", ".yml", ".yaml", ".toml"}
 C_LIKE_COMMENT = re.compile(
